@@ -9,6 +9,7 @@ extern object xpc_dictionary_create(const char **, const object *, usize);
 extern void xpc_dictionary_set_uint64(object, const char *, unsigned long long);
 extern int pause(void);
 extern unsigned sleep(unsigned);
+extern void xpc_dictionary_set_int64(object, const char *, long long);
 extern void xpc_dictionary_set_string(object, const char *, const char *);
 extern void xpc_dictionary_set_value(object, const char *, object);
 extern long long xpc_dictionary_get_int64(object, const char *);
@@ -35,6 +36,25 @@ static int configure_domain(object pipe, unsigned type, unsigned uid, int consol
     return error;
 }
 
+// launchctl kill SIGTERM for one named guest job. Its Mach services are
+// activated on demand, so the next scan starts it with the configured transport.
+static int reload_bluetooth(object pipe, unsigned type, unsigned uid, int console)
+{
+    object request = xpc_dictionary_create(0, 0, 0);
+    object reply = 0;
+    if (!request) return -1;
+    xpc_dictionary_set_uint64(request, "type", type);
+    xpc_dictionary_set_uint64(request, "handle", uid);
+    xpc_dictionary_set_uint64(request, "subsystem", 3);
+    xpc_dictionary_set_uint64(request, "routine", 812);
+    xpc_dictionary_set_string(request, "name", "com.apple.bluetoothd");
+    xpc_dictionary_set_int64(request, "signal", 15);
+    int error = _xpc_pipe_interface_routine(pipe, 0, request, &reply, 0);
+    if (!error) error = reply ? (int)xpc_dictionary_get_int64(reply, "error") : -1;
+    dprintf(console, "oneplus-bt: domain %u/%u service reload result %d\n", type, uid, error);
+    return error;
+}
+
 // A successful service stays idle until shutdown. Only failed starts need
 // another spawn, so they can inherit the manager's newly available port.
 static void stay_configured(void)
@@ -54,10 +74,17 @@ int main(void)
     int console = open("/dev/console", 1);
     if (configure_domain(pipe, 1, 0, console)) return 1;
     // The system domain owns bluetoothd. The mobile domain can appear later.
+    int user_ready = 0;
     for (unsigned attempt = 0; attempt < 6; ++attempt) {
-        if (!configure_domain(pipe, 2, 501, console)) break;
+        if (!configure_domain(pipe, 2, 501, console)) {
+            user_ready = 1;
+            break;
+        }
         sleep(5);
     }
+    // launchd returns 113 when the job is absent from this domain.
+    if (reload_bluetooth(pipe, 1, 0, console) == 113 && user_ready)
+        reload_bluetooth(pipe, 2, 501, console);
     stay_configured();
     return 0;
 }
