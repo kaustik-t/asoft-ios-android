@@ -249,7 +249,7 @@ final class RootedJob {
             // this version's GPU plug-in goes beside the kernel here, before root lists the image set (the list below then names it)
             boolean laid = false;
             try {
-                laid = HostedAddon.ensure(app);
+                laid = HostedAddon.ensure(app, new RootedPrefs(app).onePlusMetal() && HostedAddon.hasOnePlusMetal(app));
                 if (laid) {
                     did.add("put this version's GPU plug-in beside the kernel");
                 }
@@ -546,8 +546,12 @@ final class RootedJob {
             }
             // Not laid here: laying would make root's lists stale in the same breath, and root's start preflight would refuse
             // the unlisted file with its own words. Set up lays it and has root list the folder again.
-            if (HostedAddon.waiting(app)) {
-                throw new Failed("This version brings a new GPU plug-in for iOS 27 that is not beside the kernel yet: press Set up first.");
+            try {
+                if (HostedAddon.waiting(app)) {
+                    throw new Failed("Press Set up to install the selected iOS graphics driver before starting.");
+                }
+            } catch (IOException e) {
+                throw new Failed("Could not read the graphics driver configuration: " + e.getMessage());
             }
             final String render = new RootedPrefs(app).render();
             Mine mine = mine(app);
@@ -579,6 +583,11 @@ final class RootedJob {
             }
             // from this start on the store's marker is the set's seed (kept or started over): the record says so (HostedStoreSeed)
             AppLog.note(app, "hosted: data: " + HostedStoreSeed.started(HostedRun.root(app)));
+            Ipa27.forRooted(Ipa27.dir(HostedRun.root(app)), () -> {
+                try (java.io.InputStream in = app.getAssets().open(Ipa27.ADDON_ASSET)) {
+                    return Io.readAll(in);
+                }
+            }, s -> AppLog.note(app, "hosted: " + s));
             step("Starting iOS 27…");
             // From here on a session may be open that this app cannot watch: how it ends is told afterwards.
             RootedReturnNote.armed(app);

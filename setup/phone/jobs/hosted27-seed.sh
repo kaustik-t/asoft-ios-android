@@ -221,7 +221,7 @@ mkdir -p "$SW/overlay"
 env ONEIOS_HOOK_API=1 ONEIOS_BUILD="$BUILD" ONEIOS_VERSION="$VERSION" ONEIOS_EPOCH="$EPOCH" \
 	ONEIOS_OS_ROOT="$R" ONEIOS_DATA="$SW/data" ONEIOS_OVERLAY="$SW/overlay" ONEIOS_OWNERS="$SW/owners.tsv" \
 	ONEIOS_INFO="$SW/hook-info.json" ONEIOS_HELPERS="$K/bin/helpers" ONEIOS_METAL_PLUGIN="$K/bin/NativeAdrenoMetal.bundle" \
-	ONEIOS_CAMERA_PLUGIN="$K/no-camera-plugin" ONEIOS_SCALE="$SCALE" ONEIOS_ROOTTWEAK_ARGS="$ROOTTWEAK_ARGS" \
+	ONEIOS_CAMERA_PLUGIN="{CAMERA_DIR}" ONEIOS_SCALE="$SCALE" ONEIOS_ROOTTWEAK_ARGS="$ROOTTWEAK_ARGS" \
 	$PY "$K/oneios/userland/image-hook" || {
 	rc=$?
 	die 5 "the userland hook failed (exit $rc)"

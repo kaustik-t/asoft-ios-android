@@ -11,6 +11,13 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.CheckBox;
+import android.widget.EditText;
+import android.util.AtomicFile;
+import android.widget.Toast;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.ProgressBar;
@@ -241,6 +248,12 @@ public class RootedActivity extends Activity {
                 }
                 if (removeEntry) {
                     m.getMenu().add(0, 2, 1, RootedRemove.MENU_ITEM);
+                }
+                if (HostedAddon.hasOnePlusMetal(this)) {
+                    m.getMenu().add(Ipa27Activity.MENU_ITEM).setOnMenuItemClickListener(i -> {
+                        startActivity(new android.content.Intent(this, Ipa27Activity.class));
+                        return true;
+                    });
                 }
                 m.setOnMenuItemClickListener(i -> {
                     if (i.getItemId() == 2) {
@@ -722,12 +735,128 @@ public class RootedActivity extends Activity {
         row(g, "Frame counter", "Counts the frames iOS shows: a line a second in the engine's log of the session (under Most "
                 + "recent session), with the slowest frame's time.", fps ? "On" : "Off",
                 sessionOpen ? null : v -> flip(() -> prefs.setFps(!fps)));
+        if (RootedRuntime.onePlus12(RootedDevice.here())) {
+            if (HostedAddon.hasOnePlusMetal(this)) {
+                boolean updated = prefs.onePlusMetal();
+                row(g, "Graphics driver", "Tap to switch the iOS Metal driver and prepare the selected version for the next start.",
+                        updated ? "OneiOS 0.1.80" : "Original", sessionOpen ? null : v -> {
+                            prefs.setOnePlusMetal(!updated);
+                            shownKey = "";
+                            RootedJob.setUp(this);
+                        });
+            }
+            File cameraProfile = new File(getNoBackupFilesDir(), "oneplus-camera-v54");
+            boolean cameraEnabled = cameraProfile.isFile();
+            row(g, "Camera model", "V54 loads the iPhone camera configuration. It can affect guest audio. Tap to switch for the next start.",
+                    cameraEnabled ? "V54" : "Default", sessionOpen ? null : v -> flip(() -> {
+                        try {
+                            if (cameraEnabled) {
+                                if (!cameraProfile.delete()) throw new IOException("delete");
+                            } else if (!cameraProfile.createNewFile()) throw new IOException("create");
+                        } catch (IOException e) {
+                            Toast.makeText(this, "Could not change the camera model", Toast.LENGTH_SHORT).show();
+                        }
+                    }));
+            row(g, "Protected Wi-Fi", "Save the exact network name and password for direct WPA2 or WPA3 joins.",
+                    "Configure", sessionOpen ? null : v -> wifiPassword());
+        }
         row(g, "Mobile network", "On gives iOS the phone's modem and SIM while it runs: the signal, and what this phone's "
                 + "port carries of calls, SMS and mobile data. Off: iOS has no mobile network (Wi-Fi is not affected).",
                 cell ? "On" : "Off", sessionOpen ? null : v -> flip(() -> prefs.setCell(!cell)));
         TextView n = text(sessionOpen ? "Used from the next start on: iOS runs now." : "Used from the next start on.", 12.5f,
                 Ui.FAINT);
         n.setPadding(dp(18), dp(8), dp(18), 0);
+    }
+
+    private void wifiPassword() {
+        LinearLayout fields = new LinearLayout(this);
+        fields.setPadding(dp(24), 0, dp(24), 0);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        EditText network = new EditText(this);
+        network.setHint("Network name (SSID)");
+        network.setSingleLine();
+        network.setSaveEnabled(false);
+        fields.addView(network);
+        android.widget.Button useConnected = new android.widget.Button(this);
+        useConnected.setText("Use Android’s connected Wi-Fi");
+        fields.addView(useConnected);
+        useConnected.setOnClickListener(v -> {
+            useConnected.setEnabled(false);
+            new Thread(() -> {
+                String ssid = null;
+                try {
+                    RootedRoot.Result result = RootedRoot.of(this).runText(
+                            "cmd wifi status | sed -n 's/^[[:space:]]*Wifi is connected to \"\\(.*\\)\"$/| \\1/p'", 5000);
+                    if (result.reply.rows.size() == 1) ssid = result.reply.rows.get(0);
+                } catch (IOException ignored) { }
+                final String connected = ssid;
+                runOnUiThread(() -> {
+                    if (!network.isAttachedToWindow()) return;
+                    useConnected.setEnabled(true);
+                    if (connected == null || connected.isEmpty()
+                            || connected.getBytes(StandardCharsets.UTF_8).length > 32) {
+                        network.setError("Could not read the connected network. You can enter its name here.");
+                    } else {
+                        network.setText(connected);
+                        network.setError(null);
+                    }
+                });
+            }, "connected-wifi-name").start();
+        });
+        EditText password = new EditText(this);
+        password.setSingleLine();
+        password.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setSaveEnabled(false);
+        password.setHint("Wi-Fi password");
+        fields.addView(password);
+        AtomicFile credential = new AtomicFile(new File(getNoBackupFilesDir(), "oneplus-wifi-sae"));
+        try (java.io.FileInputStream in = credential.openRead()) {
+            int length = in.read();
+            int keyLength = in.read();
+            if (length > 0 && length <= 32 && keyLength >= 8 && keyLength <= 63) {
+                byte[] name = new byte[length];
+                new java.io.DataInputStream(in).readFully(name);
+                network.setText(new String(name, StandardCharsets.UTF_8));
+            }
+        } catch (IOException ignored) { }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Protected Wi-Fi")
+                .setMessage("Enter the name exactly as shown in Wi-Fi settings. The app keeps this password privately on this phone until you clear it.")
+                .setView(fields).setNegativeButton("Cancel", null)
+                .setNeutralButton("Clear saved", (d, w) -> credential.delete())
+                .setPositiveButton("Save", null).create();
+        dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.setOnDismissListener(d -> password.getText().clear());
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            byte[] ssid = network.getText().toString().getBytes(StandardCharsets.UTF_8);
+            if (ssid.length < 1 || ssid.length > 32) {
+                network.setError("Enter a network name of 1 to 32 UTF-8 bytes.");
+                return;
+            }
+            byte[] key = password.getText().toString().getBytes(StandardCharsets.UTF_8);
+            if (key.length < 8 || key.length > 63 || android.text.TextUtils.indexOf(password.getText(), '\0') >= 0) {
+                java.util.Arrays.fill(key, (byte) 0);
+                password.setError("Enter a password of 8 to 63 UTF-8 bytes.");
+                return;
+            }
+            FileOutputStream out = null;
+            try {
+                out = credential.startWrite();
+                out.write(ssid.length);
+                out.write(key.length);
+                out.write(ssid);
+                out.write(key);
+                credential.finishWrite(out);
+                Toast.makeText(this, "Wi-Fi network saved", Toast.LENGTH_SHORT).show();
+                dialog.dismiss();
+            } catch (IOException e) {
+                if (out != null) credential.failWrite(out);
+                password.setError("Could not save the Wi-Fi settings.");
+            } finally {
+                java.util.Arrays.fill(key, (byte) 0);
+            }
+        });
     }
 
     private void flip(Runnable change) {

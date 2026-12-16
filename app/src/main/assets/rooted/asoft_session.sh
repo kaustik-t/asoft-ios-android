@@ -1771,6 +1771,48 @@ step_one() {
     say "could not write port.conf into control/ and session/; nothing of Android has changed"
     exit 4
   fi
+  if [ "$(port_get port.id)" = oneplus/OP595DL1 ] && [ -x "$TR/system/bin/cmd" ]; then
+    "$TR/system/bin/cmd" wifi get-country-code 2>/dev/null |
+      awk '/^Wifi Country Code = [A-Z][A-Z]$/ {print $NF; exit}' > "$CONTROL/wifi.country"
+  fi
+  if [ "$(port_get port.id)" = oneplus/OP595DL1 ] && [ -x "$TR/system/bin/getprop" ]; then
+    "$TR/system/bin/getprop" persist.vendor.service.bdroid.bdaddr |
+      awk 'length($0)==17 && $0 ~ /^([[:xdigit:]][[:xdigit:]]:){5}[[:xdigit:]][[:xdigit:]]$/ && tolower($0) !~ /^(00:00:00:00:00:00|ff:ff:ff:ff:ff:ff|02:00:00:00:00:00)$/ {print}' > "$SESS/bluetooth.addr"
+  fi
+  # Open the optional credential as the app UID. Only a bounded record crosses into the session.
+  if [ "$(port_get port.id)" = oneplus/OP595DL1 ] && [ -f "$APP/no_backup/oneplus-wifi-sae" ]; then
+    if ! (umask 077; "$BB" setuidgid "$APP_UID:$APP_GID" /system/bin/sh -c "test -f '$APP_L/no_backup/oneplus-wifi-sae' && head -c 98 '$APP_L/no_backup/oneplus-wifi-sae'" > "$SESS/wifi.sae"); then
+      rm -f "$SESS/wifi.sae"
+      say "The saved WPA3 network could not be read."
+    fi
+  fi
+  if [ "$(port_get port.id)" = oneplus/OP595DL1 ] && [ -f "$APP/no_backup/oneplus-camera-v54" ]; then
+    : > "$CONTROL/camera-v54"
+  fi
+  # Read the preferred default-data APN while the telephony provider is available.
+  case "$RENDER:$(port_get port.id)" in
+    *,cell:oneplus/OP595DL1)
+      if [ -x "$TR/system/bin/content" ]; then
+        "$TR/system/bin/content" query --uri content://telephony/carriers/preferapn --projection apn:type 2>/dev/null |
+          awk -F 'apn=|, type=' '/^Row: 0 apn=/ && $2 ~ /^[A-Za-z0-9.-]+$/ && length($2) <= 100 &&
+              (("," $3 ",") ~ /,default,/ || $3 == "*") {print $2; exit}' > "$CONTROL/data.apn"
+        "$TR/system/bin/content" query --uri content://telephony/carriers/sim_apn_list --projection apn:type 2>/dev/null |
+          awk -F 'apn=|, type=' '/^Row: / && $2 ~ /^[A-Za-z0-9.-]+$/ && length($2) <= 100 &&
+              ("," $3 ",") ~ /,ims,/ {if (name != "" && name != $2) ambiguous=1; name=$2}
+              END {if (name != "" && !ambiguous) print name}' > "$CONTROL/ims.apn"
+      fi
+      ;;
+  esac
+  # WindowManager goes away in step three. Keep its projection when this port describes
+  # the active logical viewport instead of the physical panel (OxygenOS Standard mode).
+  dh_logical=
+  dh_port_size="$(port_get panel.width)x$(port_get panel.height)"
+  if [ -x "$TR/system/bin/wm" ]; then
+    dh_logical=$("$TR/system/bin/wm" size 2>/dev/null | awk -v port="$dh_port_size" '
+      /^Physical size: [0-9]+x[0-9]+$/ { physical=$3 }
+      /^Override size: [0-9]+x[0-9]+$/ { logical=$3 }
+      END { if (physical && physical != logical && logical == port) print logical }')
+  fi
   write_baseline
 }
 
@@ -2058,7 +2100,12 @@ display_named() {
 start_display_helper() {
   dh_h=$STAGE/runtime/bin/oneios-display
   if [ -f "$dh_h" ] && [ ! -L "$dh_h" ] && [ -x "$dh_h" ] && is_roots "$dh_h"; then
-    a_spawn display -o "$CONTROL/display.log" -- "$BB" setsid "$dh_h" --session "$STAGE/session" --takeover --wait 60
+    set -- --session "$STAGE/session" --takeover --wait 60
+    if [ -n "$dh_logical" ]; then
+      set -- "$@" --no-projection --logical "$dh_logical"
+      say "display helper will use Android's logical viewport $dh_logical"
+    fi
+    a_spawn display -o "$CONTROL/display.log" -- "$BB" setsid "$dh_h" "$@"
     printf '%s\n' "$SPAWN_PID" > "$CONTROL/display.pid"
     if display_named "$SPAWN_PID"; then
       a_write "/proc/$SPAWN_PID/oom_score_adj" 0
@@ -2235,6 +2282,99 @@ recheck_set() {
   say "view re-check: runtime, image and Data store as the preflight found them (image hashes not recomputed)"
 }
 
+# ipa_prepare: the apps of .ipa files (the app's Ipa27). Nothing at all when the Data store's folder has no ipa/ of the
+# app's. Else the session folder gets ipa/kernel.kc, a link to the set's kernel as the view shows it, with the two side
+# files the engine reads beside a kernel: the set's add-on with the installer's three entries after its own (the part's
+# bytes pinned by IPA_ADDON_SHA, the set's add-on checked by the preflight's hashes), and the set's list with the
+# installer's line and the apps' lines (each one checked: 40 hex digits, app/BUNDLE/PATH, printable, no /../, at most 646
+# bytes; the phone's regex takes no repetition count above 255, R-1.6.23). While an
+# app waits (ipa/inbox.img, the app's), the inbox goes in as the last disk, after the set's disks in the engine's own
+# order (a disk= replaces its whole list). IPA_SET gets the --set words; any doubt leaves all of them out, and iOS starts
+# as it would without the apps. Every file the engine reads here is root's: the app's files are copied in first.
+IPA_ADDON_SHA=0e8d2b28367ec6a9f8fcfd63c57f0e5abeb8d10a37f4416196ab277cce07a7ce
+IPA_CDHASH=5d07aa3b8ba5ef6a3321993800736638273fb78c
+ipa_le32() {
+  printf "\\$(printf %03o $(($1 & 255)))\\$(printf %03o $((($1 >> 8) & 255)))\\$(printf %03o $((($1 >> 16) & 255)))\\$(printf %03o $((($1 >> 24) & 255)))"
+}
+ipa_u32() {
+  od -An -tu4 -j "$2" -N4 "$1" 2> /dev/null | tr -d ' \n'
+}
+ipa_prepare() {
+  IPA_SET=
+  ip_d=$DATA/ipa
+  { [ -d "$ip_d" ] && [ ! -L "$ip_d" ]; } || return 0
+  is_apps "$ip_d" || { say "ipa: data/ipa is not the app's; the .ipa apps are left out"; return 0; }
+  ip_o=$SESS/ipa
+  rm -rf "$ip_o" 2> /dev/null
+  mkdir -p "$ip_o" 2> /dev/null || { say "ipa: session/ipa cannot be made; the .ipa apps are left out"; return 0; }
+  ip_a=$IMG/kernel.kc.gpuaddon
+  ip_l=$IMG/kernel.kc.gpuaddon.cdhashes
+  for ip_f in "$IMG/kernel.kc" "$ip_a" "$ip_l"; do
+    { [ -f "$ip_f" ] && [ ! -L "$ip_f" ]; } || { say "ipa: the set has no ${ip_f##*/}; the .ipa apps are left out"; return 0; }
+  done
+  ip_p=$ip_d/installer.addon
+  { [ -f "$ip_p" ] && [ ! -L "$ip_p" ] && is_apps "$ip_p"; } || { say "ipa: data/ipa has no installer add-on; the .ipa apps are left out"; return 0; }
+  cp "$ip_p" "$ip_o/part" 2> /dev/null || { say "ipa: the installer add-on cannot be copied; the .ipa apps are left out"; return 0; }
+  ip_h=$(sha256sum "$ip_o/part" 2> /dev/null)
+  ip_h=${ip_h%% *}
+  [ "$ip_h" = "$IPA_ADDON_SHA" ] || { say "ipa: data/ipa/installer.addon is not this build's ($ip_h); the .ipa apps are left out"; return 0; }
+  # the two add-ons: magic, u32 count, u32 0, u64 total (the file's size)
+  ip_n=$(ipa_u32 "$ip_a" 8)
+  ip_t=$(ipa_u32 "$ip_a" 16)
+  ip_th=$(ipa_u32 "$ip_a" 20)
+  ip_s=$(stat -c %s "$ip_a" 2> /dev/null)
+  ip_pn=$(ipa_u32 "$ip_o/part" 8)
+  ip_ps=$(stat -c %s "$ip_o/part" 2> /dev/null)
+  case "$ip_n.$ip_t.$ip_th.$ip_s.$ip_pn.$ip_ps" in
+    *[!0-9.]*|.*|*..*|*.) say "ipa: the set's add-on cannot be read; the .ipa apps are left out"; return 0 ;;
+  esac
+  if [ "$(head -c 8 "$ip_a")" != NGPUADD2 ] || [ "$ip_th" != 0 ] || [ "$ip_t" != "$ip_s" ] || [ "$ip_n" -lt 1 ] || [ "$ip_n" -gt 4000 ] \
+    || [ "$ip_pn" != 3 ] || [ "$ip_s" -gt 67108864 ]; then
+    say "ipa: the set's add-on is not one the engine reads (count $ip_n, total $ip_t of $ip_s bytes); the .ipa apps are left out"
+    return 0
+  fi
+  ip_nn=$((ip_n + ip_pn))
+  ip_tt=$((ip_s + ip_ps - 24))
+  { printf NGPUADD2; ipa_le32 "$ip_nn"; ipa_le32 0; ipa_le32 "$ip_tt"; ipa_le32 0
+    tail -c +25 "$ip_a"; tail -c +25 "$ip_o/part"; } > "$ip_o/kernel.kc.gpuaddon" 2> /dev/null
+  rm -f "$ip_o/part"
+  [ "$(stat -c %s "$ip_o/kernel.kc.gpuaddon" 2> /dev/null)" = "$ip_tt" ] \
+    || { say "ipa: the add-on with the installer came out wrong; the .ipa apps are left out"; rm -rf "$ip_o"; return 0; }
+  # the list: the set's lines, the installer's, then the apps' (their own file is copied first, then checked line by line)
+  ip_c=$ip_d/rooted.cdhashes
+  true > "$ip_o/apps"
+  if [ -f "$ip_c" ] && [ ! -L "$ip_c" ] && is_apps "$ip_c"; then
+    head -n 20000 "$ip_c" 2> /dev/null > "$ip_o/apps"
+  fi
+  { grep -E '^[0-9a-f]{40} ' "$ip_l"
+    printf '%s oneios/sapd/asoft-ipa\n' "$IPA_CDHASH"
+    grep -E '^[0-9a-f]{40} app/[A-Za-z0-9.-]+/[ -~]+$' "$ip_o/apps" | grep -v -F '/../' | awk 'length($0) <= 646'
+  } > "$ip_o/kernel.kc.gpuaddon.cdhashes" 2> /dev/null
+  ip_k=$(grep -c ' app/' "$ip_o/kernel.kc.gpuaddon.cdhashes" 2> /dev/null)
+  rm -f "$ip_o/apps"
+  ln -s /data/image/kernel.kc "$ip_o/kernel.kc" 2> /dev/null || { say "ipa: the kernel link cannot be made; the .ipa apps are left out"; rm -rf "$ip_o"; return 0; }
+  # the inbox: after the set's disks as the engine lists them when it is given none
+  ip_w=
+  ip_i=$ip_d/inbox.img
+  if [ -f "$ip_i" ] && [ ! -L "$ip_i" ] && is_apps "$ip_i"; then
+    if [ -f "$IMG/xnuhost.conf" ] && grep -qE '^[[:space:]]*(disk|data-store)' "$IMG/xnuhost.conf"; then
+      say "ipa: the set lists its own disks; the inbox is left out"
+    else
+      for ip_x in os.img systemos.img app.img; do
+        if [ -f "$IMG/$ip_x" ]; then ip_w="$ip_w --set disk=/data/image/$ip_x"; fi
+      done
+      if [ -f "$IMG/data.seed" ]; then
+        ip_w="$ip_w --set data-store=/data/data/data.img,/data/image/data.seed --set disk=/data/image/data.seed"
+      else
+        ip_w="$ip_w --set data-store=/data/data/data.img"
+      fi
+      ip_w="$ip_w --set disk=/data/data/ipa/inbox.img"
+    fi
+  fi
+  IPA_SET=" --set kernel=/data/session/ipa/kernel.kc$ip_w"
+  say "ipa: the engine takes the kernel's add-on with the installer and ${ip_k:-0} app line(s)$( [ -n "$ip_w" ] && printf ', and the inbox as its last disk')"
+}
+
 # ram_floor: R-6.31 step 15. IN_FLOOR is the engine's ram-host-floor: RAM_HOST_FLOOR, or, in a development build only
 # (the staged app is com.asoft.ios.dev), the first line of the stage's ram-floor.dev when that is a regular file of
 # root's that says <digits>M from 1536M to 8192M (a way to try other floors without a new build). Anything else keeps
@@ -2290,6 +2430,62 @@ mode_inner() {
   if [ -z "$in_ns" ] || [ "$in_ns" = "$(readlink "$TR/proc/1/ns/mnt" 2> /dev/null)" ]; then
     die "this shell is still in init's mount namespace; nothing may be mounted"
   fi
+  in_data_env=
+  # This modem exposes the two guest data contexts on existing IPA links.
+  # Remember only idle, address-free links. The return checks their ifindex.
+  port_load "$CONTROL/port.conf" || :
+  if [ -s "$CONTROL/wifi.country" ]; then
+    read -r country < "$CONTROL/wifi.country"
+    case "$country" in [A-Z][A-Z]) in_data_env="ASOFT_WIFI_COUNTRY=$country" ;; esac
+  fi
+  if [ "$(port_get port.id)" = oneplus/OP595DL1 ]; then in_data_env="$in_data_env ASOFT_ONEPLUS_BT=1 ASOFT_KERNEL_CLOCK=1"; fi
+  if [ -f "$CONTROL/camera-v54" ]; then in_data_env="$in_data_env ASOFT_CAMERA_V54=1"; fi
+  case "$in_render:$(port_get port.id)" in
+    *,cell:oneplus/OP595DL1)
+      if [ -s "$CONTROL/data.apn" ]; then
+        read -r apn < "$CONTROL/data.apn"
+        case "$apn" in ''|*[!A-Za-z0-9.-]*) ;; *) in_data_env="$in_data_env ASOFT_DEFAULT_APN=$apn" ;; esac
+      fi
+      if [ -s "$CONTROL/ims.apn" ]; then
+        read -r apn < "$CONTROL/ims.apn"
+        case "$apn" in ''|*[!A-Za-z0-9.-]*) ;; *) in_data_env="$in_data_env ASOFT_IMS_APN=$apn" ;; esac
+      fi
+      in_data_env="$in_data_env ASOFT_SHARED_VOICE=1"
+      # The observed internet contexts were pdp_ip0 and pdp_ip2. Reserve the
+      # third link for pdp_ip1 only on boots where a third link is actually idle.
+      guest_unit=0
+      for unit in 1 2 3 4; do
+        dev=rmnet_data$unit
+        net=$TR/sys/class/net
+        [ -d "$net/$dev" ] || continue
+        parent=$(cat "$net/rmnet_ipa0/ifindex" 2>/dev/null) || continue
+        [ "$parent" = "$(cat "$net/$dev/iflink" 2>/dev/null)" ] || continue
+        flags=$(cat "$net/$dev/flags" 2>/dev/null) || continue
+        [ $((flags & 1)) = 0 ] || continue
+        addresses=$(ip -o addr show dev "$dev" 2>/dev/null) || continue
+        [ -z "$addresses" ] || continue
+        idx=$(cat "$net/$dev/ifindex") || continue
+        is_uint "$idx" || continue
+        printf '%s\n' "$idx" > "$CONTROL/$dev.index" || continue
+        # Only the guest should answer IPv6 neighbor discovery on its modem link.
+        knob=/proc/sys/net/ipv6/conf/$dev/disable_ipv6
+        if [ "$(cat "$TR$knob" 2>/dev/null)" = 0 ]; then
+          printf '0\n' > "$CONTROL/$dev.ipv6" || continue
+          a_write "$knob" 1 || say "could not suspend Android IPv6 on $dev"
+        fi
+        if a_run ip link set dev "$dev" up; then
+          in_data_env="$in_data_env ASOFT_PDP$guest_unit=$unit"
+          say "direct mobile data: pdp_ip$guest_unit uses $dev on mux $((unit + 1))"
+          case "$guest_unit" in 0) guest_unit=2 ;; 2) guest_unit=1 ;; 1) break ;; esac
+        else
+          if [ -s "$CONTROL/$dev.ipv6" ]; then
+            a_write "$knob" 0 || continue
+          fi
+          rm -f "$CONTROL/$dev.index" "$CONTROL/$dev.ipv6"
+        fi
+      done
+      ;;
+  esac
   STEP=private
   a_mount --make-rprivate / || die "making the mount tree private failed"
   STEP=tmpfs
@@ -2313,6 +2509,8 @@ mode_inner() {
   done
   STEP=recheck
   recheck_set "$in_xnu"
+  STEP=ipa
+  ipa_prepare
   STEP=state
   [ -f "$CONTROL/state" ] || die "control/state is missing"
   exec 3< "$CONTROL/state"
@@ -2387,6 +2585,7 @@ mode_inner() {
   case $in_render in
     *,cell) in_set="$in_set --set baseband=auto"; say "mobile network: the engine takes --set baseband=auto (iOS gets the modem and the SIM)" ;;
   esac
+  in_set="$in_set$IPA_SET"
   STEP=lastlook
   in_s=$(fd3_state)
   guest_wanted "$in_s" || die "the session gave up while the guest was being prepared (state '$in_s')"
@@ -2394,7 +2593,7 @@ mode_inner() {
   say "starting /data/runtime/$in_xnu (pid $$)"
   STEP=exec
   # shellcheck disable=SC2086
-  a_exec ONEIOS_SESSION_ABI=1 ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
+  a_exec $in_data_env ONEIOS_SESSION_ABI=1 ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
     ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session ASOFT_PORT=/data/session/port.conf TMPDIR=/data/session/tmp \
     PATH=/system/bin:/system/xbin -- \
     "/data/runtime/$in_xnu" --session-abi 1 --mode takeover --runtime /data/runtime --image /data/image \

@@ -167,6 +167,14 @@ final class RootedPrefs {
         p.edit().putString("render", v ? "fast" : "full").apply();
     }
 
+    boolean onePlusMetal() {
+        return getBoolean("oneplus_metal");
+    }
+
+    void setOnePlusMetal(boolean value) {
+        putBoolean("oneplus_metal", value);
+    }
+
     /** iOS is told the panel runs at 60 Hz, so it draws at most 60 frames a second; false: the panel's own rate. */
     boolean hz60() {
         return getBoolean("hz60");

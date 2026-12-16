@@ -20,6 +20,7 @@ public class PortCatalogTest {
         return new RootedDevice.Phone(m, d, s);
     }
 
+    private static final String ONEPLUS = "device/oneplus/OP595DL1/port.toml";
     private static final String S25 = "device/samsung/pa3q/port.toml";
     private static final String S23U = "device/samsung/dm3q/port.toml";
     private static final String S24 = "device/samsung/e3q/port.toml";
@@ -51,7 +52,7 @@ public class PortCatalogTest {
     public void theBuiltInCatalogHasNoProblems() {
         PortCatalog c = PortCatalog.builtin();
         assertEquals(c.problems.toString(), 0, c.problems.size());
-        assertEquals(Arrays.asList(S23U, S24, S26U, S25BASE, S25), paths(c));
+        assertEquals(Arrays.asList(ONEPLUS, S23U, S24, S26U, S25BASE, S25), paths(c));
     }
 
     // ---- the gate ----
@@ -109,8 +110,7 @@ public class PortCatalogTest {
                 .replace("uses       = [\"vendor/samsung-oneui/rom\", \"soc/qcom/_family\"]", "uses       = []");
         all.put("device/zz/plainx/port.toml", plain);
         PortCatalog c = PortCatalog.of(PortFiles.schema(), all);
-        assertEquals(1, c.ports.size());
-        assertEquals("device/zz/plainx/port.toml", c.ports.get(0).path);
+        assertEquals(Arrays.asList(ONEPLUS, "device/zz/plainx/port.toml"), paths(c));
         assertNull(c.find(phone("SM-S938B", "pa3q", "SM8750")));
         assertNull(c.find(phone("SM-S928B", "e3q", "SM8650")));
         assertNotNull(c.find(phone("ZZ-1X", "plainx", "SM8750")));
@@ -129,7 +129,7 @@ public class PortCatalogTest {
         Map<String, String> all = new LinkedHashMap<>(PortFiles.all());
         all.put(S25, PortFiles.text(S25).replace("bind_nas   = 69", "bind_nas   = 700"));
         PortCatalog c = PortCatalog.of(PortFiles.schema(), all);
-        assertEquals(Arrays.asList(S23U, S24, S26U, S25BASE), paths(c));
+        assertEquals(Arrays.asList(ONEPLUS, S23U, S24, S26U, S25BASE), paths(c));
         assertEquals(c.problems.toString(), 1, c.problems.size());
         assertTrue(c.problems.get(0), c.problems.get(0).startsWith(S25 + ": [modem] bind_nas is 700"));
     }
@@ -163,7 +163,7 @@ public class PortCatalogTest {
 
     @Test
     public void theReasonNamesThePortsPhones() throws IOException {
-        assertTrue(RootedDevice.whyNot(phone("SM-S911B", "dm1q", "SM8550")).contains("the Galaxy S23 Ultra, the Galaxy S24 Ultra, the Galaxy S25, the Galaxy S25 Ultra and the Galaxy S26 Ultra"));
+        assertTrue(RootedDevice.whyNot(phone("SM-S911B", "dm1q", "SM8550")).contains("the Galaxy S23 Ultra, the Galaxy S24 Ultra, the Galaxy S25, the Galaxy S25 Ultra, the Galaxy S26 Ultra and the OnePlus 12"));
         assertEquals("iOS 27 runs on the Galaxy S25 Ultra (pa3q, SM8750); this SM-S938 is pa3qxx, SM8750.",
                 RootedDevice.whyNot(phone("SM-S938B", "pa3qxx", "SM8750")));
     }

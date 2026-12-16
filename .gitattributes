@@ -7,3 +7,4 @@
 app/src/main/assets/rooted/*.sh text eol=lf
 app/src/main/assets/rooted/*.sh.in text eol=lf
 app/src/test/sh/** text eol=lf
+app/src/test/sh/rooted/tests/*.addon binary

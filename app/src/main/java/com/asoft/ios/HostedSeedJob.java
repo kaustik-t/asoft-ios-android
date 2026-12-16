@@ -97,9 +97,17 @@ final class HostedSeedJob {
     // -- the pure parts -------------------------------------------------------------------------------------
 
     /** The job script's placeholders ({BUILD} ...) and what the plan fills them with. */
+    private static final String CAMERA_SHA = "1c5724875d717aae87c19e7e2812643229275a984d15f554b275563a54f653c7";
+    private static final String CAMERA_NAME = "H9ISP.mediacapture";
+
+    static String cameraScript(String script) {
+        return script.replace("{CAMERA_DIR}", "$K/camera-" + CAMERA_SHA);
+    }
+
     static Map<String, String> vars(HostedSetupPlan plan) throws IOException {
         HostedSetupPlan.Seed seed = plan.needSeed();
         Map<String, String> v = new LinkedHashMap<>();
+        v.put("CAMERA_DIR", "$K/no-camera-plugin");
         v.put("BUILD", plan.build);
         v.put("EPOCH", String.valueOf(seed.epoch));
         v.put("SCALE", String.valueOf(seed.scale));
@@ -494,8 +502,19 @@ final class HostedSeedJob {
         File unpacked = new File(jd, "out");
         try {
             String script = asset(c, "setup/phone/jobs/" + JOB + ".sh");
+            boolean camera = "24A446".equals(plan.build) && RootedRuntime.onePlus12(RootedDevice.here());
+            if (camera) script = cameraScript(script);
             String recipe = recipe(script, plan);
-            TarIo.write(inTar, inFiles(asset(c, "setup/phone/prelude.sh"), script, plan, kitDir));
+            Map<String, Object> inputs = inFiles(asset(c, "setup/phone/prelude.sh"), script, plan, kitDir);
+            if (camera) {
+                File plugin = new File(jd, CAMERA_NAME);
+                try (InputStream in = c.getAssets().open("hosted/24A446/" + CAMERA_NAME)) {
+                    Files.copy(in, plugin.toPath());
+                }
+                if (!CAMERA_SHA.equals(HostedRun.sha256(plugin))) throw new IOException("Camera plug-in checksum mismatch");
+                inputs.put("kit/camera-" + CAMERA_SHA + "/" + CAMERA_NAME, plugin);
+            }
+            TarIo.write(inTar, inputs);
             try (RandomAccessFile r = new RandomAccessFile(outRaw, "rw")) {
                 r.setLength(OUT_BYTES);
             }
