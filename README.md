@@ -275,7 +275,7 @@ framework has to stop for as long as iOS has them.
   debug build, so its setup needs no download; a release fetches them from the addresses
   `setup/hosted27.json` pins. The rooted mode's ports are the data files in `ports/`.
 - For rooted mode on the OnePlus 12 CPH2581, run `NDK=/path/to/ndk sh tools/oneplus12/build-engine.sh`
-  before assembling the APK. This builds the device-specific engine and camera helper from pinned asoft-hosted and
+  before assembling the APK. This builds the device-specific engine, speaker helper and camera helper from pinned asoft-hosted and
   virglrenderer sources with the direct Wi-Fi, modem and camera changes in `tools/oneplus12/network.patch`.
   Rootless mode and the other ports use the usual engine. On the CPH2581, open **When iOS 27 starts → Protected Wi-Fi → Configure**
   to save the exact SSID and password for a direct WPA2 or WPA3 join.
@@ -283,7 +283,7 @@ framework has to stop for as long as iOS has them.
   Open **⋯ → Install apps from .ipa files…**, choose one or more unencrypted IPA files, and start rooted iOS 27. The app signs them locally and shows the result in the same menu after returning to Android.
   New CPH2581 seeds include the 24A446 capture plug-in from [OneiOS v0.1.80](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.80).
   For the camera migration on existing Data stores and the optional Safari graphics-driver switch in debug builds,
-  run `python tools/oneplus12/metal-addon.py ASOFT_HOSTED ORIGINAL_ADDON ONEIOS_ADDON` before assembling.
+  run `python tools/oneplus12/metal-addon.py ASOFT_HOSTED ORIGINAL_ADDON ONEIOS_ADDON` before assembling. The script reads the pinned helper kit from the debug assets or from an explicit `--seed-kit PATH`.
   The build uses `clang` and `ld64.lld` for the guest installer. Start iOS once to stage the capture plug-in, then return to Android and start iOS again to mount it.
   Use the asoft-hosted checkout pinned in build-engine.sh, the original add-on from setup/hosted27.json,
   and kernel/24A446/gpuaddon from OneiOS v0.1.80. The script verifies both inputs and retains ASoftware’s bundled services.

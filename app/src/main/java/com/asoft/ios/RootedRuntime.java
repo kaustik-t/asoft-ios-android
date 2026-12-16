@@ -74,6 +74,7 @@ final class RootedRuntime {
         }
         List<Part> parts = new ArrayList<>(PARTS);
         parts.set(0, new Part(true, "libxnuhost_oneplus12.so", ENGINE_NAME));
+        parts.set(1, new Part(true, "liboneiosaudio_oneplus12.so", "bin/oneios-audio"));
         parts.set(4, new Part(true, "liboneioscamera_oneplus12.so", "bin/oneios-camera"));
         return parts;
     }

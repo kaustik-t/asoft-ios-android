@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("asoft_hosted", type=Path)
 parser.add_argument("original_addon", type=Path)
 parser.add_argument("oneios_24a446_addon", type=Path)
+parser.add_argument("--seed-kit", type=Path, help="Pinned hosted27 helper kit")
 args = parser.parse_args()
 sys.path.insert(0, str(args.asoft_hosted / "sapd/addon"))
 import sapd_addon as addon
@@ -51,10 +53,13 @@ with tempfile.TemporaryDirectory() as temp:
                     here / "bluetooth-start.c", "-o", obj], check=True)
     subprocess.run(["ld64.lld", "-arch", "arm64", "-platform_version", "ios", "16.0", "16.0",
                     "-adhoc_codesign", "-no_uuid", "-o", Path(temp) / "bt-start", obj, here / "libSystem.tbd"], check=True)
-    bt = addon.Entry.from_data("bluetooth/bt-start", 0o755, (Path(temp) / "bt-start").read_bytes())
-bluetooth = [bt, addon.Entry.from_data("oneios/services.d/bt-start.conf", 0o644,
-                                      b"arg=/private/var/ngpu/bluetooth/bt-start\nbootstrap=0\nkeepalive=1\nthrottle=1\n"),
-             addon.Entry.from_data("oneios/enabled/bt-start", 0o644, b"")]
+    bt = addon.Entry.from_data("oneios/bin/oneios-init", 0o755, (Path(temp) / "bt-start").read_bytes())
+kit = json.loads((root / "setup/hosted27.json").read_text())["kit"]
+with tarfile.open(args.seed_kit or assets / kit["url"].split("/")[-1]) as archive:
+    manager = archive.extractfile("bin/helpers/oneios-init").read()
+if hashlib.sha256(manager).hexdigest() != "accade48b7e8c7c33b525af0d72f673e5eea6371c8eebdfc7e0a7326f9459fe6":
+    raise ValueError("Unexpected guest service manager")
+bluetooth = [bt, addon.Entry.from_data("bluetooth/stock/oneios-init", 0o755, manager)]
 camera = [addon.Entry.from_data(plugin_path, 0o755, plugin),
           addon.Entry.from_data(installer_path, 0o755, installer),
           addon.Entry.from_data("oneios/services.d/camera-install.conf", 0o644,
@@ -69,7 +74,7 @@ for name, replacements in [("oneplus-camera", {}), ("oneplus-metal", metal)]:
     for item in hashes:
         if item["name"] in replacements:
             item["cdhash"] = addon.macho_cdhash(addon.inflate(replacements[item["name"]]))
-    for entry in [*camera[:2], bt]:
+    for entry in [*camera[:2], *bluetooth]:
         hashes.append({"name": entry.name, "cdhash": addon.macho_cdhash(addon.inflate(entry))})
     variant = {"file": pins["file"], "sha256": hashlib.sha256(merged).hexdigest(),
                "size": len(merged), "cdhashes": hashes}

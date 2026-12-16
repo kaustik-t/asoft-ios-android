@@ -2438,7 +2438,12 @@ mode_inner() {
     read -r country < "$CONTROL/wifi.country"
     case "$country" in [A-Z][A-Z]) in_data_env="ASOFT_WIFI_COUNTRY=$country" ;; esac
   fi
-  if [ "$(port_get port.id)" = oneplus/OP595DL1 ]; then in_data_env="$in_data_env ASOFT_ONEPLUS_BT=1 ASOFT_KERNEL_CLOCK=1"; fi
+  if [ "$(port_get port.id)" = oneplus/OP595DL1 ]; then
+    in_data_env="$in_data_env ASOFT_ONEPLUS_BT=1 ASOFT_KERNEL_CLOCK=1"
+    # OxygenOS can leave a lingering playback track stalled across guest sounds.
+    # Keep it for short UI pauses and request capture only while iOS needs it.
+    in_data_env="$in_data_env ONEIOS_AUDIO_LINGER_S=2 ASOFT_AUDIO_MIC_AHEAD_S=0 ASOFT_AUDIO_MIC_KEEP=0"
+  fi
   if [ -f "$CONTROL/camera-v54" ]; then in_data_env="$in_data_env ASOFT_CAMERA_V54=1"; fi
   case "$in_render:$(port_get port.id)" in
     *,cell:oneplus/OP595DL1)

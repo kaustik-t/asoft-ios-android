@@ -177,7 +177,8 @@ final class RootedPrefs {
 
     /** iOS is told the panel runs at 60 Hz, so it draws at most 60 frames a second; false: the panel's own rate. */
     boolean hz60() {
-        return getBoolean("hz60");
+        return p.getBoolean("hz60", "CPH2581".equals(android.os.Build.MODEL)
+                && "OP595DL1".equals(android.os.Build.DEVICE));
     }
 
     void setHz60(boolean v) {
