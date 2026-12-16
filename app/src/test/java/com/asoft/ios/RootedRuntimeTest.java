@@ -18,6 +18,16 @@ public class RootedRuntimeTest {
     private static final String H2 = "2222222222222222222222222222222222222222222222222222222222222222";
 
     @Test
+    public void directEngineIsSpecificToThisOnePlus() {
+        assertEquals("liboneioscamera_oneplus12.so", RootedRuntime.partsFor(
+                new RootedDevice.Phone("CPH2581", "OP595DL1", "SM8650")).get(4).source);
+        assertEquals("libxnuhost_oneplus12.so", RootedRuntime.partsFor(
+                new RootedDevice.Phone("CPH2581", "OP595DL1", "SM8650")).get(0).source);
+        assertEquals("libxnuhost.so", RootedRuntime.partsFor(
+                new RootedDevice.Phone("other", "OP595DL1", "SM8650")).get(0).source);
+    }
+
+    @Test
     public void theMappingIsTheSpecifiedOne() {
         Map<String, String> m = new LinkedHashMap<>();
         for (RootedRuntime.Part p : RootedRuntime.PARTS) {

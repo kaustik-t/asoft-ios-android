@@ -68,11 +68,11 @@ public class HostedSeedJobTest {
         assertEquals("--no-awake", v.get("ROOTTWEAK_ARGS"));
         assertEquals("20798", v.get("ENTRIES"));
         assertEquals("c2d281a69b14915bc153c54b5120e30de7526a9d", v.get("COMMIT"));
-        assertEquals(Arrays.asList("BUILD", "EPOCH", "SCALE", "ROOTTWEAK_ARGS", "ENTRIES", "COMMIT"), new ArrayList<>(v.keySet()));
+        assertEquals(Arrays.asList("CAMERA_DIR", "BUILD", "EPOCH", "SCALE", "ROOTTWEAK_ARGS", "ENTRIES", "COMMIT"), new ArrayList<>(v.keySet()));
     }
 
     @Test
-    public void theRealScriptHasExactlyTheSixPlaceholdersTheVarsFill() throws Exception {
+    public void theRealScriptHasExactlyThePlaceholdersTheVarsFill() throws Exception {
         String script = text(SCRIPT);
         Map<String, String> v = HostedSeedJob.vars(HostedSetupPlan.load(HostedK2Fixture.PINS));
         // every one is in the script (so this is no vacuous check), and after the fill no {UPPER_CASE} word is left
@@ -80,6 +80,8 @@ public class HostedSeedJobTest {
             assertTrue(k + " is not a placeholder of the script any more", script.contains("{" + k + "}"));
         }
         String filled = HostedSeedJob.fill(script, v);
+        assertTrue(filled.contains("ONEIOS_CAMERA_PLUGIN=\"$K/no-camera-plugin\""));
+        assertTrue(HostedSeedJob.fill(HostedSeedJob.cameraScript(script), v).contains("ONEIOS_CAMERA_PLUGIN=\"$K/camera-"));
         Matcher left = Pattern.compile("\\{[A-Z][A-Z_]+\\}").matcher(filled);
         boolean found = left.find();
         assertFalse("the script has a placeholder that the runner does not fill: " + (found ? left.group() : ""), found);

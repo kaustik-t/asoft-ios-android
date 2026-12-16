@@ -11,22 +11,29 @@ import org.junit.Test;
 
 public class RootedDeviceTest {
     private static final String NOT_SUPPORTED_PREFIX =
-            "Not supported on this phone yet: it is made for the Galaxy S23 Ultra, the Galaxy S24 Ultra, the Galaxy S25, the Galaxy S25 Ultra and the Galaxy S26 Ultra, and this is ";
+            "Not supported on this phone yet: it is made for the Galaxy S23 Ultra, the Galaxy S24 Ultra, the Galaxy S25, the Galaxy S25 Ultra, the Galaxy S26 Ultra and the OnePlus 12, and this is ";
 
     private static RootedDevice.Phone phone(String m, String d, String s) {
         return new RootedDevice.Phone(m, d, s);
     }
 
     @Test
-    public void thePortsAreTheTwoPhonesOfTheTableTheTwoFromOneiOSsRecordsAndTheS23Ultra() {
+    public void theBuiltInPortsMatchTheirPhones() {
         PortCatalog ports = PortCatalog.builtin();
         assertEquals(ports.problems.toString(), 0, ports.problems.size());
-        assertEquals(5, ports.ports.size());
-        PortFile s23 = ports.ports.get(0);
-        PortFile s24 = ports.ports.get(1);
-        PortFile s26 = ports.ports.get(2);
-        PortFile s25base = ports.ports.get(3);
-        PortFile s25 = ports.ports.get(4);
+        assertEquals(6, ports.ports.size());
+        PortFile oneplus = ports.find(phone("CPH2581", "OP595DL1", "SM8650"));
+        assertNotNull(oneplus);
+        assertEquals("partial", oneplus.tier);
+        assertEquals("touchpanel", oneplus.conf.get("touch.ic_name"));
+        assertEquals("com.android.launcher", oneplus.conf.get("back.launcher"));
+        assertEquals("/sys/class/kgsl/kgsl-3d0", oneplus.conf.get("gpu.sysfs"));
+        assertNull(ports.find(phone("CPH2581", "OP595DL1", "SM8750")));
+        PortFile s24 = ports.find(phone("SM-S928B", "e3q", "SM8650"));
+        PortFile s26 = ports.find(phone("SM-S948B", "m3q", "SM8850"));
+        PortFile s25base = ports.find(phone("SM-S931B", "pa1q", "SM8750"));
+        PortFile s25 = ports.find(phone("SM-S938B", "pa3q", "SM8750"));
+        PortFile s23 = ports.find(phone("SM-S918B", "dm3q", "SM8550"));
         assertEquals(Arrays.asList("Galaxy S23 Ultra", "SM-S918", "dm3q", "SM8550", "experimental"),
                 Arrays.asList(s23.name, s23.modelPrefixes.get(0), s23.device, s23.soc, s23.tier));
         assertEquals(Arrays.asList("Galaxy S24 Ultra", "SM-S928", "e3q", "SM8650"),
@@ -37,7 +44,7 @@ public class RootedDeviceTest {
                 Arrays.asList(s26.name, s26.modelPrefixes.get(0), s26.device, s26.soc, s26.tier));
         assertEquals(Arrays.asList("Galaxy S25", "SM-S931", "pa1q", "SM8750", "experimental"),
                 Arrays.asList(s25base.name, s25base.modelPrefixes.get(0), s25base.device, s25base.soc, s25base.tier));
-        assertEquals(Arrays.asList("SM-S918 dm3q SM8550", "SM-S928 e3q SM8650", "SM-S948 m3q SM8850", "SM-S931 pa1q SM8750", "SM-S938 pa3q SM8750"),
+        assertEquals(Arrays.asList("CPH2581 OP595DL1 SM8650", "SM-S918 dm3q SM8550", "SM-S928 e3q SM8650", "SM-S948 m3q SM8850", "SM-S931 pa1q SM8750", "SM-S938 pa3q SM8750"),
                 ports.devicesBlock());
     }
 

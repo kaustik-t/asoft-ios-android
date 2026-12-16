@@ -15,8 +15,8 @@ enough: no root, no unlocked bootloader, no Termux and no PC. The app downloads 
 servers and builds it on the phone.
 
 New in 0.1.8: **iOS 27 runs natively**, on the phone's own CPU and GPU with no QEMU and no CPU translation:
-without root as an app, or with root taking the whole phone over. It is experimental and has run on a
-Galaxy S25 Ultra only ([more below](#ios-27-native-experimental)).
+without root as an app, or with root taking the whole phone over. It is experimental and has run on the
+Galaxy S25 Ultra and OnePlus 12 ([more below](#ios-27-native-experimental)).
 
 0.1.9 fixes its start without root: in 0.1.8 iOS 27's kernel panicked a few minutes after Start on
 phones other than ours ("no task process or thread").
@@ -156,7 +156,7 @@ start boots in 5 to 7 minutes; a save comes back in about 5 s.
 
 iOS 27.0.1 (24A446, as an iPhone18,2), and not in QEMU: iOS's kernel runs as a program on Android's
 own Linux kernel and iOS's processes run directly on the phone's CPU and GPU
-([How it works](#how-it-works)). It has run on a Galaxy S25 Ultra only. Both modes use the same
+([How it works](#how-it-works)). Rooted sessions have run on a Galaxy S25 Ultra and a OnePlus 12. Both modes use the same
 image set and the same data, so what you did in one is there in the other.
 
 *Native* here means that iOS's own code, its kernel included, runs on the phone's CPU untranslated.
@@ -181,7 +181,7 @@ hardware around it (the timer, the interrupt controller and the devices).
 - In both modes the App Store can be browsed without an Apple ID: its Games, Apps and Search pages
   load, their requests signed on the phone. Apple ID sign-in, downloads and purchases do not work.
 - The rooted mode needs a port, a data file that names one phone model's panel, touch, clocks and
-  heat limits ([ports/](ports/README.md)). The Galaxy S25 Ultra's is the one that was run; the Galaxy
+  heat limits ([ports/](ports/README.md)). Rooted sessions have run on the Galaxy S25 Ultra and OnePlus 12 (CPH2581); the Galaxy
   S23 Ultra's was run once by its owner (it boots, but is laggy: its port says what was seen); the
   Galaxy S24 Ultra, S25 and S26 Ultra have ports made from other people's records that nobody has run
   here.
@@ -274,6 +274,19 @@ framework has to stop for as long as iOS has them.
   `app/src/main/assets/hosted/runtime.json` records. `pull-hosted-kit.sh` puts the two kits into a
   debug build, so its setup needs no download; a release fetches them from the addresses
   `setup/hosted27.json` pins. The rooted mode's ports are the data files in `ports/`.
+- For rooted mode on the OnePlus 12 CPH2581, run `NDK=/path/to/ndk sh tools/oneplus12/build-engine.sh`
+  before assembling the APK. This builds the device-specific engine and camera helper from pinned asoft-hosted and
+  virglrenderer sources with the direct Wi-Fi, modem and camera changes in `tools/oneplus12/network.patch`.
+  Rootless mode and the other ports use the usual engine. On the CPH2581, open **When iOS 27 starts → Protected Wi-Fi → Configure**
+  to save the exact SSID and password for a direct WPA2 or WPA3 join.
+  The optional **Camera model → V54** setting selects the iPhone camera configuration at the next start. Switch it back to Default if guest audio stops. The guest can otherwise pass the bridge only a derived WPA2 key for some networks.
+  Open **⋯ → Install apps from .ipa files…**, choose one or more unencrypted IPA files, and start rooted iOS 27. The app signs them locally and shows the result in the same menu after returning to Android.
+  New CPH2581 seeds include the 24A446 capture plug-in from [OneiOS v0.1.80](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.80).
+  For the camera migration on existing Data stores and the optional Safari graphics-driver switch in debug builds,
+  run `python tools/oneplus12/metal-addon.py ASOFT_HOSTED ORIGINAL_ADDON ONEIOS_ADDON` before assembling.
+  The build uses `clang` and `ld64.lld` for the guest installer. Start iOS once to stage the capture plug-in, then return to Android and start iOS again to mount it.
+  Use the asoft-hosted checkout pinned in build-engine.sh, the original add-on from setup/hosted27.json,
+  and kernel/24A446/gpuaddon from OneiOS v0.1.80. The script verifies both inputs and retains ASoftware’s bundled services.
 - The app: `./gradlew assembleDebug` (Android Studio's JDK, SDK 36, NDK 29). A release build is
   signed when `~/.android/asoft-ios-release.properties` (or `$ASOFT_SIGNING`) names a key.
 - Tests and measurements on a phone over adb: `dev/` (`dev/test-*.sh`; input goes to the phone only

@@ -231,11 +231,17 @@ final class PhoneSetupHosted {
     }
 
     /** The recipe of this build's seed job (HostedSeedJob.recipe), or null when the build's script or plan cannot be read. */
-    private static String recipeNow(Context c, HostedSetupPlan plan) {
+    private static String recipeNow(Context c, HostedSetupPlan plan, String made) {
         String r = recipeOnce;
         if (r == null && plan != null) {
             try (InputStream s = c.getAssets().open("setup/phone/jobs/" + HostedSeedJob.JOB + ".sh")) {
-                r = HostedSeedJob.recipe(new String(Io.readAll(s), StandardCharsets.UTF_8).replace("\r\n", "\n"), plan);
+                String script = new String(Io.readAll(s), StandardCharsets.UTF_8).replace("\r\n", "\n");
+                r = HostedSeedJob.recipe(script, plan);
+                // A working Data store made with the previous recipe can keep its seed.
+                if ("24A446".equals(plan.build) && RootedRuntime.onePlus12(RootedDevice.here())) {
+                    if (r.equals(made)) return r;
+                    return HostedSeedJob.recipe(HostedSeedJob.cameraScript(script), plan);
+                }
                 recipeOnce = r;
             } catch (IOException | RuntimeException e) {
                 return null;
@@ -273,8 +279,9 @@ final class PhoneSetupHosted {
             return new UpdateState(null, plan, null, false);
         }
         File root = root(c);
+        String made = HostedSeedJob.madeRecipe(HostedSeedJob.keep(root));
         HostedCurrency.Result found = HostedCurrency.check(HostedCurrency.read(HostedRun.image(root)), plan,
-                HostedSetupCore.ownKernel(root), HostedSeedJob.madeRecipe(HostedSeedJob.keep(root)), recipeNow(c, plan));
+                HostedSetupCore.ownKernel(root), made, recipeNow(c, plan, made));
         HostedUpdate.Action a = HostedUpdate.decide(found, plan, HostedData.exists(HostedRun.data(root)));
         String w = waived;
         return new UpdateState(a, plan, a.needed() ? updateUnfinished : null, w != null && w.equals(a.key()));

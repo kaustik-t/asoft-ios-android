@@ -261,6 +261,10 @@ final class HostedPanel extends LinearLayout {
             // the phone's checks (the engine's self-check runs once and is kept) and the limit's switch: not on the UI thread
             HostedGate.Verdict gate = HostedDevice.check(activity);
             HostedPhantom.State ls = HostedPhantomAccess.state(activity, false);
+            String ipaSaid = HostedService.running() ? "" : Ipa27.absorbRooted(Ipa27.dir(root), s -> AppLog.note(activity, s));
+            if (!ipaSaid.isEmpty()) {
+                activity.runOnUiThread(() -> Toast.makeText(activity, ipaSaid, Toast.LENGTH_LONG).show());
+            }
             // the store's blocks are a stat of one file, the free room one statfs
             long data = HostedData.bytes(dataDir, SIZER);
             boolean there = HostedData.exists(dataDir);
@@ -928,6 +932,12 @@ final class HostedPanel extends LinearLayout {
                 });
             }
         }
+        if (setThere && !setupRuns()) {
+            m.getMenu().add(Ipa27Activity.MENU_ITEM).setOnMenuItemClickListener(i -> {
+                activity.startActivity(new Intent(activity, Ipa27Activity.class));
+                return true;
+            });
+        }
         m.getMenu().add(0, 4, 0, StartChoice.switchLabel(kept));
         // the rooted mode's own screen (set up, status, logs, the Data store fix): where root is in play
         if (kept == StartChoice.Mode.ROOTED || new RootedPrefs(activity).grantedBefore()) {
@@ -1081,6 +1091,7 @@ final class HostedPanel extends LinearLayout {
                     AppLog.note(activity, "hosted: Data store erased, " + HostedData.size(freed) + " freed");
                     // the device's picture was of that iPhone
                     HostedThumb.file(HostedRun.root(activity)).delete();
+                    Ipa27.erased(Ipa27.dir(HostedRun.root(activity)));
                     result = "iOS 27's iPhone is erased: " + HostedData.size(freed) + " free again";
                 } catch (IOException e) {
                     AppLog.note(activity, "hosted: Data store erase failed: " + e.getMessage());

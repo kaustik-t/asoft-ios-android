@@ -538,6 +538,23 @@ test_T46() {
 }
 reg T-46 session_display_helper
 
+test_T46viewport() {
+  sess_phone
+  pc_set panel.width 1080
+  pc_set panel.height 2376
+  cat > "$T/system/bin/wm" <<'WM'
+#!/bin/sh
+[ "$1" = size ] || exit 1
+echo 'Physical size: 1440x3168'
+echo 'Override size: 1080x2376'
+WM
+  chmod 755 "$T/system/bin/wm"
+  run_sess
+  assert_rc 0
+  assert_trace_order '^SPAWN display .* --takeover --wait 60 --no-projection --logical 1080x2376$'
+}
+reg T-46viewport session_display_helper_logical_viewport
+
 test_T47() {
   _apk=/data/app/~~x==/com.asoft.ios-y==/base.apk
   cat > "$TW/cases" <<'EOF'

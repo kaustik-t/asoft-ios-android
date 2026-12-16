@@ -61,6 +61,8 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode"
             android:screenOrientation="portrait" />
 
+        <activity android:name=".Ipa27Activity" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden" />
+
         <!-- the rooted mode (iOS 27 on the phone's own kernel); exported in the debug build only: adb opens it in tests -->
         <activity
             android:name=".RootedActivity"

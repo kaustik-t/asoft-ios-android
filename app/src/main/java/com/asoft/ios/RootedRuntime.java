@@ -64,6 +64,20 @@ final class RootedRuntime {
             new Part(false, "rooted-runtime/oneios-display.dex", "lib/oneios-display.dex"),
             new Part(false, "rooted-runtime/oneios-net.sh", "bin/oneios-net.sh")));
 
+    static boolean onePlus12(RootedDevice.Phone phone) {
+        return "CPH2581".equals(phone.model) && "OP595DL1".equals(phone.device) && "SM8650".equals(phone.soc);
+    }
+
+    static List<Part> partsFor(RootedDevice.Phone phone) {
+        if (!onePlus12(phone)) {
+            return PARTS;
+        }
+        List<Part> parts = new ArrayList<>(PARTS);
+        parts.set(0, new Part(true, "libxnuhost_oneplus12.so", ENGINE_NAME));
+        parts.set(4, new Part(true, "liboneioscamera_oneplus12.so", "bin/oneios-camera"));
+        return parts;
+    }
+
     // ---- pure part
 
     /** Files under bin/ get the owner-execute bit; nothing else does. */
@@ -220,7 +234,7 @@ final class RootedRuntime {
         List<String> missing = new ArrayList<>();
         Map<String, String> shas = new LinkedHashMap<>();
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);
-        for (Part p : PARTS) {
+        for (Part p : partsFor(RootedDevice.here())) {
             String sha = null;
             try {
                 if (p.library) {
@@ -253,6 +267,9 @@ final class RootedRuntime {
             version = version(new String(RootedRoot.readAll(in), StandardCharsets.UTF_8));
         } catch (IOException e) {
             version = null;
+        }
+        if (partsFor(RootedDevice.here()) != PARTS) {
+            version = shas.get(ENGINE_NAME).substring(0, 12);
         }
         if (version == null) {
             return Plan.problem("The engine's version is not in this build's assets/" + HOSTED_JSON_ASSET
@@ -298,7 +315,7 @@ final class RootedRuntime {
         deleteTree(fresh);
         list.delete();
         Map<String, Part> byName = new LinkedHashMap<>();
-        for (Part p : PARTS) {
+        for (Part p : partsFor(RootedDevice.here())) {
             byName.put(p.name, p);
         }
         File libs = new File(c.getApplicationInfo().nativeLibraryDir);

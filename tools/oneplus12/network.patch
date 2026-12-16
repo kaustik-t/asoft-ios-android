@@ -1,0 +1,1152 @@
+diff --git a/engine/runtime/bridges/baseband/baseband.c b/engine/runtime/bridges/baseband/baseband.c
+index d98d2e8..78b7a8c 100755
+--- a/engine/runtime/bridges/baseband/baseband.c
++++ b/engine/runtime/bridges/baseband/baseband.c
+@@ -85,6 +85,8 @@ static void slot_calls(void *ctx, const qmux_calls *calls)
+   if (!b->call) return;
+   bool active = false, over_ip = false;
+   for (unsigned i = 0; i < calls->n && !active; i++) {
++    // A rejected dial can leave CC_IN_PROGRESS as its only indication.
++    if (calls->call[i].state == CA_STATE_CC_IN_PROGRESS && getenv("ASOFT_SHARED_VOICE")) continue;
+     if (!br_callaudio_state_active(calls->call[i].state)) continue;
+     active = true;
+     over_ip = br_callaudio_mode_over_ip(calls->call[i].mode);
+@@ -266,6 +268,7 @@ br_baseband *br_baseband_create(const br_baseband_config *cfg, br_bb_send_fn sen
+   if (!cfg->no_call_audio && (cfg->mode == BR_BB_AUTO || cfg->call_audio)) {
+     br_callaudio_config ac = cfg->call_audio ? *cfg->call_audio : (br_callaudio_config){ 0 };
+     if (!ac.log) ac.log = b->logf;
++    if (getenv("ASOFT_SHARED_VOICE")) ac.qcom_sessions = true;
+     b->call = br_callaudio_create(&ac);
+     if (b->logf) {
+       fputs(b->call ? "calls: Android's call path follows the guest's calls (callaudio)" : "calls: the call path could not start: calls will have no sound", b->logf);
+diff --git a/engine/runtime/bridges/baseband/callaudio.c b/engine/runtime/bridges/baseband/callaudio.c
+index 4f2d5a0..bdaf415 100755
+--- a/engine/runtime/bridges/baseband/callaudio.c
++++ b/engine/runtime/bridges/baseband/callaudio.c
+@@ -108,7 +108,9 @@ static int set_parameters(br_callaudio *ca, const char *kv)
+   ab_put_string(&ca->parcel, kv);
+   char what[80];
+   snprintf(what, sizeof what, "setParameters \"%s\"", kv);
+-  return transact(ca, CA_AUDIO_FLINGER, CA_CODE_SET_PARAMETERS, what);
++  // OxygenOS 16's IAudioFlingerService assigns setParameters transaction 20.
++  uint32_t code = ca->cfg.qcom_sessions ? 20 : CA_CODE_SET_PARAMETERS;
++  return transact(ca, CA_AUDIO_FLINGER, code, what);
+ }
+ 
+ static int set_phone_state(br_callaudio *ca, int mode)
+@@ -122,6 +124,7 @@ static int set_phone_state(br_callaudio *ca, int mode)
+ 
+ static void send_slot(br_callaudio *ca, int slot)
+ {
++  if (ca->cfg.qcom_sessions) { ca->on_slot = slot; return; }
+   char kv[40];
+   snprintf(kv, sizeof kv, "g_call_sim_slot=0x%02x", slot);
+   set_parameters(ca, kv);
+@@ -131,7 +134,11 @@ static void send_slot(br_callaudio *ca, int slot)
+ static void send_state(br_callaudio *ca, int state)
+ {
+   char kv[40];
+-  snprintf(kv, sizeof kv, "g_call_state=%d", state);
++  if (ca->cfg.qcom_sessions) {
++    // The CPH2581 HAL accepts one voice session per modem subscription, for both CS and IMS.
++    unsigned vsid = ca->on_slot == 2 ? 0x11dc5000u : 0x11c05000u;
++    snprintf(kv, sizeof kv, "vsid=%u;call_state=%d", vsid, state == CA_CALL_OFF ? 1 : 2);
++  } else snprintf(kv, sizeof kv, "g_call_state=%d", state);
+   set_parameters(ca, kv);
+   ca->on_state = state;
+ }
+@@ -141,15 +148,18 @@ static void apply(br_callaudio *ca, const want *w, unsigned from)
+ {
+   if (w) {
+     int state = w->over_ip ? CA_CALL_OVER_IP : CA_CALL_CS;
++    if (ca->cfg.qcom_sessions) state = CA_CALL_CS; // active for either access technology
+     int slot = (w->subscription == 1 ? 1 : 0) + 1;
+     if (!ca->on) {
+       LOG(ca, "a call needs its sound (source %u, subscription %d, %s): Android's call path on", from, slot - 1, w->over_ip ? "over LTE/NR" : "CS");
+       send_slot(ca, slot);
++      if (ca->cfg.qcom_sessions) set_phone_state(ca, CA_MODE_IN_CALL);
+       send_state(ca, state);
+-      set_phone_state(ca, CA_MODE_IN_CALL);
++      if (!ca->cfg.qcom_sessions) set_phone_state(ca, CA_MODE_IN_CALL);
+       ca->on = true;
+       __atomic_add_fetch(&ca->stats.calls_on, 1, __ATOMIC_RELAXED);
+     } else {
++      if (slot != ca->on_slot && ca->cfg.qcom_sessions) send_state(ca, CA_CALL_OFF);
+       if (slot != ca->on_slot) { LOG(ca, "the call's subscription is now %d", slot - 1); send_slot(ca, slot); }
+       if (state != ca->on_state) { LOG(ca, "the call now goes %s", w->over_ip ? "over LTE/NR" : "CS"); send_state(ca, state); }
+     }
+diff --git a/engine/runtime/bridges/baseband/callaudio.h b/engine/runtime/bridges/baseband/callaudio.h
+index 58181f8..30d422b 100755
+--- a/engine/runtime/bridges/baseband/callaudio.h
++++ b/engine/runtime/bridges/baseband/callaudio.h
+@@ -54,6 +54,7 @@ typedef struct {
+   void *transact_ctx;
+   FILE *log;            // one line per change and per call made ("callaudio: ..."); NULL: none
+   int owner_uid;        // the uid setPhoneState names as the call's owner (whose capture stays allowed); root by default
++  bool qcom_sessions;              // paired vsid and call_state parameters
+ } br_callaudio_config;
+ 
+ // NULL with errno on failure. Nothing is called on audioserver until a call needs it.
+diff --git a/engine/runtime/bridges/baseband/celldata.c b/engine/runtime/bridges/baseband/celldata.c
+index 3cb01da..3d096ad 100755
+--- a/engine/runtime/bridges/baseband/celldata.c
++++ b/engine/runtime/bridges/baseband/celldata.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #define _GNU_SOURCE
+ #include "celldata.h"
++#include "../qmi/qmux_proxy.h"
+ #include <arpa/inet.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -54,11 +55,11 @@ struct br_celldata {
+ static int open_netdev(br_celldata *c, unsigned unit, int *ifindex, bool *vnet)
+ {
+   char name[IFNAMSIZ], path[96];
+-  snprintf(name, sizeof name, "rmnet_data%u", c->cfg.first_netdev + unit);
++  snprintf(name, sizeof name, "rmnet_data%u", qmux_netdev(unit, c->cfg.first_netdev));
+   int idx = (int)if_nametoindex(name);
+   if (!idx) { LOG(c, "pdp_ip%u: no netdev %s", unit, name); return -1; }
+   snprintf(path, sizeof path, "/proc/sys/net/ipv6/conf/%s/disable_ipv6", name);
+-  int s = open(path, O_WRONLY | O_CLOEXEC);
++  int s = qmux_reserved_pdp(unit) ? -1 : open(path, O_WRONLY | O_CLOEXEC);
+   bool v6_off = false;
+   if (s >= 0) { v6_off = write(s, "1", 1) == 1; close(s); }
+   int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, htons(ETH_P_ALL));
+@@ -77,7 +78,7 @@ static int open_netdev(br_celldata *c, unsigned unit, int *ifindex, bool *vnet)
+   snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", name);
+   struct ethtool_value gro = { .cmd = ETHTOOL_SGRO, .data = 0 };
+   ifr.ifr_data = (void *)&gro;
+-  bool gro_off = !ioctl(fd, SIOCETHTOOL, &ifr);
++  bool gro_off = !qmux_reserved_pdp(unit) && !ioctl(fd, SIOCETHTOOL, &ifr);
+   memset(&ifr.ifr_ifru, 0, sizeof ifr.ifr_ifru);
+   bool up = false;
+   if (!ioctl(fd, SIOCGIFFLAGS, &ifr)) {
+diff --git a/engine/runtime/bridges/camera/backend_hal.c b/engine/runtime/bridges/camera/backend_hal.c
+index ca28aa4..1e6bec5 100755
+--- a/engine/runtime/bridges/camera/backend_hal.c
++++ b/engine/runtime/bridges/camera/backend_hal.c
+@@ -388,8 +388,9 @@ static int hal_init(void)
+   hal.callback_class = AIBinder_Class_define(CALLBACK, class_create, class_destroy, callback_transact);
+   if (!hal.provider_class || !hal.device_class || !hal.session_class || !hal.callback_class) return -ENOMEM;
+   // cam_binder_threads() above: the HAL's calls into the callback arrive on those threads.
+-  hal.provider = check_service(PROVIDER "/internal/0");
+-  if (!hal.provider) { cam_log("hal: no service " PROVIDER "/internal/0"); return -ENOENT; }
++  hal.provider = check_service(PROVIDER "/vendor_qti/0");
++  if (!hal.provider) hal.provider = check_service(PROVIDER "/internal/0");
++  if (!hal.provider) { cam_log("hal: no vendor_qti/0 or internal/0 service for " PROVIDER ""); return -ENOENT; }
+   if (!AIBinder_associateClass(hal.provider, hal.provider_class)) { cam_log("hal: the provider is not an " PROVIDER); return -EPROTO; }
+   hal.callback = AIBinder_new(hal.callback_class, &hal);
+   if (!hal.callback) return -ENOMEM;
+diff --git a/engine/runtime/bridges/camera/link.c b/engine/runtime/bridges/camera/link.c
+index a254177..fa2fc39 100755
+--- a/engine/runtime/bridges/camera/link.c
++++ b/engine/runtime/bridges/camera/link.c
+@@ -103,6 +103,8 @@ static void *receive(void *arg)
+ 
+ br_camera *br_camera_helper(const char *path, const char *backend)
+ {
++  // Bionic can report a successful spawn even if the child fails to exec.
++  if (access(path, X_OK)) { br_log(0, "camera: off: %s: %s", path, strerror(errno)); return NULL; }
+   int pair[2];
+   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) { br_log(0, "camera: off: socketpair: %s", strerror(errno)); return NULL; }
+   br_camera *c = calloc(1, sizeof *c);
+diff --git a/engine/runtime/bridges/qmi/qmux_proxy.c b/engine/runtime/bridges/qmi/qmux_proxy.c
+index 8955f9a..1f35d54 100755
+--- a/engine/runtime/bridges/qmi/qmux_proxy.c
++++ b/engine/runtime/bridges/qmi/qmux_proxy.c
+@@ -57,6 +57,7 @@ typedef struct client {
+   // to the owner and to all that share it. Clients are grouped by the subscription they are bound to (bindval, -1: not set).
+   struct client *via;
+   int bindval;
++  bool primary_mux;
+   struct { uint16_t up, guest; struct client *c; } map[4 * MAX_PENDING];
+   unsigned nmap;
+   uint16_t next_txn;
+@@ -213,6 +214,39 @@ static void trace_frame(qmux_proxy *p, char dir, const uint8_t *f, size_t n, con
+     if (qmi_result(&m, &res, &err)) fprintf(p->cfg.log, " result=%u error=0x%04x (%s)", res, err, qmi_error_name(err));
+     else fprintf(p->cfg.log, " result=none");
+   }
++  if (svc == QMI_SVC_VOICE && msg == QMUX_VOICE_ALL_CALL_STATUS && flags == QMI_INDICATION) {
++    size_t size;
++    const uint8_t *calls = qmi_find(&m, 1, &size);
++    if (calls && size && size == 1u + 7u * calls[0]) {
++      for (unsigned i = 0; i < calls[0]; i++) {
++        const uint8_t *call = calls + 1 + 7 * i;
++        fprintf(p->cfg.log, " call=%u state=%u type=%u mode=%u", call[0], call[1], call[2], call[4]);
++      }
++    }
++    const uint8_t *ends = qmi_find(&m, 0x14, &size);
++    if (ends && size && size == 1u + 3u * ends[0]) {
++      for (unsigned i = 0; i < ends[0]; i++) {
++        const uint8_t *end = ends + 1 + 3 * i;
++        fprintf(p->cfg.log, " ended=%u reason=%u", end[0], end[1] | end[2] << 8);
++      }
++    }
++  }
++  if (svc == QMI_SVC_WDS && msg == 0x0020) {
++    size_t size;
++    const uint8_t *v = qmi_find(&m, 0x11, &size);
++    if (flags == QMI_RESPONSE && v && size == 4)
++      fprintf(p->cfg.log, " end-type=%u end-reason=%u", v[0] | v[1] << 8, v[2] | v[3] << 8);
++    if (flags == QMI_REQUEST) {
++      v = qmi_find(&m, 0x38, &size);
++      if (v && size == 4) fprintf(p->cfg.log, " apn-type=%s", !memcmp(v, (uint8_t[]){2,0,0,0}, 4) ? "ims" :
++          !memcmp(v, (uint8_t[]){1,0,0,0}, 4) ? "internet" : "other");
++      v = qmi_find(&m, 0x19, &size);
++      if (v && size == 1) fprintf(p->cfg.log, " family=%u", *v);
++      v = qmi_find(&m, 0x14, &size);
++      fprintf(p->cfg.log, " apn=%s", !v ? "absent" : !size ? "empty" :
++              size == 8 && !strncasecmp((const char *)v, "internet", size) ? "generic" : "specified");
++    }
++  }
+   if (note) fprintf(p->cfg.log, " [%s]", note);
+   fputc('\n', p->cfg.log);
+   fflush(p->cfg.log);
+@@ -648,6 +682,35 @@ static bool ack_already_sent(unsigned service, uint8_t *d, size_t n)
+   return true;
+ }
+ 
++// The guest's ordinary voice client originates these calls. Its IMS client
++// has no registered personality. Keep the guest call type consistent when
++// the modem moves regular voice onto LTE. Host audio uses the original type.
++static void guest_call_technology(uint8_t *info)
++{
++  // The guest uses its circuit voice formatter. It rejects LTE as the
++  // technology of an ordinary voice call. Keep the real RAT for host audio.
++  if (info[2] == 2) info[2] = 0;
++  if (info[2] == 0 && info[4] == 4) info[4] = 3;
++}
++
++static void voice_for_guest(uint8_t *out, size_t size)
++{
++  qmi_msg m;
++  if (!getenv("ASOFT_SHARED_VOICE") || !qmi_parse(out, size, &m)) return;
++  bool single = m.type == QMI_RESPONSE && m.msg == 0x24;
++  bool list = m.type == QMI_INDICATION && m.msg == QMUX_VOICE_ALL_CALL_STATUS;
++  if (!single && !list && !(m.type == QMI_RESPONSE && m.msg == 0x2f)) return;
++  size_t len;
++  uint8_t *info = (uint8_t *)qmi_find(&m, list ? 1 : 0x10, &len);
++  if (!info || !len) return;
++  if (single) {
++    if (len == 5) guest_call_technology(info);
++  } else if (len == 1u + info[0] * 7u) {
++    for (unsigned i = 0; i < info[0]; i++)
++      guest_call_technology(info + 1 + 7*i);
++  }
++}
++
+ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
+ {
+   qmi_msg m;
+@@ -674,6 +737,7 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
+       pend_del(to, guest, m.msg);
+       const char *note = to == c ? NULL : "shared endpoint";
+       if (c->service == SVC_UIM) sdu = uim_for_guest(p, out, sdu);
++      if (c->service == QMI_SVC_VOICE) voice_for_guest(out, sdu);
+       if (ack_already_sent(c->service, out, sdu)) note = "already acknowledged by the phone's radio daemon: answered as success";
+       emit(p, to->service, to->cid, out, sdu, note);
+       return;
+@@ -687,6 +751,11 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
+     sdu = uim_for_guest(p, ind, sdu);
+     d = ind;
+   }
++  if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS && sdu <= sizeof ind) {
++    memcpy(ind, d, sdu);
++    voice_for_guest(ind, sdu);
++    d = ind;
++  }
+   emit(p, c->service, c->cid, d, sdu, NULL);
+   for (client *s = p->clients; s; s = s->next) if (s->via == c) emit(p, s->service, s->cid, d, sdu, "shared endpoint");
+ }
+@@ -774,7 +843,7 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
+     if (!c) { ctl_reply(p, txn, msg, 2, NULL, 0); break; }
+     c->service = (uint8_t)svc; c->cid = (uint8_t)cid; c->fake = fake;
+     c->bindval = p->bind;
+-    if (!fake && svc == QMI_SVC_NAS) {
++    if (!fake && (svc == QMI_SVC_NAS || (svc == QMI_SVC_VOICE && getenv("ASOFT_SHARED_VOICE")))) {
+       unsigned owners = 0;
+       client *o = NULL;
+       for (client *k = p->clients; k; k = k->next) {
+@@ -782,7 +851,8 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
+         owners++;
+         if (!o || (k->bindval == p->bind && o->bindval != p->bind)) o = k;
+       }
+-      if (owners >= NAS_UPSTREAMS && o) { c->via = o; c->bindval = o->bindval; }
++      if (owners >= (svc == QMI_SVC_VOICE ? 2u : NAS_UPSTREAMS) && o &&
++          (svc != QMI_SVC_VOICE || o->bindval == p->bind)) { c->via = o; c->bindval = o->bindval; }
+     }
+     if (c->via) note_line(p, svc, cid, "shares an endpoint", -1, NULL);
+     else if (!fake) {
+@@ -1018,7 +1088,7 @@ static size_t wds_bind_for_modem(uint8_t *d, size_t n, size_t cap)
+   qmi_buf b;
+   qmi_msg_begin(&b, m.type, m.txn, m.msg);
+   qmi_tlv(&b, 0x10, ep, sizeof ep);
+-  qmi_tlv_u8(&b, 0x11, (uint8_t)(mux[0] + DATA_MUX_BASE));
++  qmi_tlv_u8(&b, 0x11, (uint8_t)(1 + qmux_netdev(mux[0] - 1, DATA_MUX_BASE)));
+   for (size_t at = 0; at + 3 <= m.length; ) {
+     len = (size_t)(m.tlvs[at + 1] | m.tlvs[at + 2] << 8);
+     if (at + 3 + len > m.length) return n;
+@@ -1031,6 +1101,45 @@ static size_t wds_bind_for_modem(uint8_t *d, size_t n, size_t cap)
+   return b.size;
+ }
+ 
++// Map Internet and explicitly identified IMS sessions to the active SIM's APNs.
++// A 3GPP profile index takes precedence over a supplied APN on the modem.
++static size_t default_apn_for_modem(uint8_t *out, size_t size, const qmi_msg *m, bool primary_mux)
++{
++  const char *preferred = getenv("ASOFT_DEFAULT_APN");
++  size_t n;
++  const uint8_t *apn = qmi_find(m, 0x14, &n);
++  size_t type_len = 0;
++  const uint8_t *type = qmi_find(m, 0x38, &type_len);
++  bool internet = type && type_len == 4 && type[0] == 1 && !type[1] && !type[2] && !type[3];
++  bool ims = type && type_len == 4 && type[0] == 2 && !type[1] && !type[2] && !type[3];
++  if (ims) preferred = getenv("ASOFT_IMS_APN");
++  bool default_context = internet || ims || (!type && primary_mux);
++  if (!preferred || !*preferred || strlen(preferred) > 100 || (type && !internet && !ims) ||
++      (!apn && !default_context) ||
++      (apn && n && !(ims && ((n == 3 && !strncasecmp((const char *)apn, "ims", n)) ||
++                              (n == strlen(preferred) && !strncasecmp((const char *)apn, preferred, n)))) &&
++       (ims || n != 8 || strncasecmp((const char *)apn, "internet", n))) ||
++      (!default_context && qmi_find(m, 0x31, NULL)) || qmi_find(m, 0x32, NULL) ||
++      qmi_find(m, 0x17, NULL) || qmi_find(m, 0x18, NULL)) return size;
++  qmi_buf b;
++  qmi_msg_begin(&b, m->type, m->txn, m->msg);
++  for (size_t at = 0; at < m->length;) {
++    if (m->length - at < 3) return size;
++    uint8_t tag = m->tlvs[at];
++    size_t len = m->tlvs[at + 1] | m->tlvs[at + 2] << 8;
++    at += 3;
++    if (len > m->length - at) return size;
++    if (tag == 0x14) qmi_tlv(&b, tag, preferred, strlen(preferred));
++    else if (!default_context || tag != 0x31) qmi_tlv(&b, tag, m->tlvs + at, len);
++    at += len;
++  }
++  if (!apn) qmi_tlv(&b, 0x14, preferred, strlen(preferred));
++  qmi_msg_end(&b);
++  if (b.overflow) return size;
++  memcpy(out, b.data, b.size);
++  return b.size;
++}
++
+ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const uint8_t *sdu, size_t n)
+ {
+   qmi_msg m;
+@@ -1064,13 +1173,7 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const
+     if (r->action == QMUX_LOG) note_line(p, service, cid, "policy log", m.msg, r->why);
+   }
+   if (service == SVC_WDA && wda_handle(p, c, &m)) return;
+-  if (service == QMI_SVC_VOICE && (int)m.msg == bind_msg(p, service)) {
+-    // Which subscription this client's calls are on (report_calls); the bind itself goes to the modem as it is.
+-    size_t tl;
+-    const uint8_t *v = qmi_find(&m, 0x01, &tl);
+-    if (v && tl >= 1) c->bindval = v[0];
+-  }
+-  if (service == QMI_SVC_NAS && (int)m.msg == bind_msg(p, service)) {
++  if ((service == QMI_SVC_NAS || service == QMI_SVC_VOICE) && (int)m.msg == bind_msg(p, service)) {
+     // The guest binds this client to a subscription: it must talk through a socket bound to the same one.
+     size_t tl;
+     const uint8_t *v = qmi_find(&m, 0x01, &tl);
+@@ -1100,7 +1203,27 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const
+   uint8_t out[QMI_BUF];
+   if (sn > sizeof out) return;
+   memcpy(out, sdu, sn);
+-  if (service == QMI_SVC_WDS && m.msg == WDS_BIND_MUX_DATA_PORT) sn = wds_bind_for_modem(out, sn, sizeof out);
++  if (service == QMI_SVC_WDS && m.msg == WDS_BIND_MUX_DATA_PORT) {
++    size_t mux_len;
++    const uint8_t *mux = qmi_find(&m, 0x11, &mux_len);
++    c->primary_mux = mux && mux_len == 1 && *mux == 1 && !qmi_find(&m, 0x10, NULL);
++    sn = wds_bind_for_modem(out, sn, sizeof out);
++  }
++  if (service == QMI_SVC_WDS && m.msg == 0x0020) sn = default_apn_for_modem(out, sn, &m, c->primary_mux);
++  // Preserve the requested dial type. The modem selects the bearer for ordinary voice.
++  // Several iOS clients register independently on the same modem endpoint.
++  // Keep call status indications enabled so a later registration cannot silence the dialer.
++  if (service == QMI_SVC_VOICE && m.msg == 0x0003 && getenv("ASOFT_SHARED_VOICE")) {
++    size_t len;
++    const uint8_t *events = qmi_find(&m, 0x13, &len);
++    if (events && len == 1) out[events - sdu] = 1;
++    if (!events && sn + 4 <= sizeof out) {
++      memcpy(out + sn, (uint8_t[]){0x13, 1, 0, 1}, 4);
++      sn += 4;
++      out[5] = (uint8_t)(m.length + 4);
++      out[6] = (uint8_t)((m.length + 4) >> 8);
++    }
++  }
+   uint16_t up = ++o->next_txn;
+   if (up == 0 || up >= 0xfff0) up = o->next_txn = 1;      // QMUX_BIND_TXN is above
+   out[1] = (uint8_t)up; out[2] = (uint8_t)(up >> 8);
+diff --git a/engine/runtime/bridges/qmi/qmux_proxy.h b/engine/runtime/bridges/qmi/qmux_proxy.h
+index b1d4ff1..deaf665 100755
+--- a/engine/runtime/bridges/qmi/qmux_proxy.h
++++ b/engine/runtime/bridges/qmi/qmux_proxy.h
+@@ -18,11 +18,27 @@
+ 
+ #include "qmi.h"
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ // CommCenter's mux id m (the packets of pdp_ip<m-1>) is the phone's mux id m + QMUX_DATA_MUX_BASE: the netdev
+ // rmnet_data<m + QMUX_DATA_MUX_BASE - 1>, in the range Android's own data calls use (qmux_proxy.c, baseband/celldata.c).
+ enum { QMUX_DATA_MUX_BASE = 7, QMUX_DATA_MUX_LAST = 14 };
+ 
++// The session launcher reserves idle OnePlus IPA links before the guest starts.
++static inline unsigned qmux_reserved_pdp(unsigned unit)
++{
++  const char *link = unit == 0 ? getenv("ASOFT_PDP0") : unit == 1 ? getenv("ASOFT_PDP1") : unit == 2 ? getenv("ASOFT_PDP2") : NULL;
++  if (!link || link[0] < '1' || link[0] > '4' || link[1]) return 0;
++  return (unsigned)(link[0] - '0');
++}
++
++static inline unsigned qmux_netdev(unsigned unit, unsigned base)
++{
++  unsigned reserved = qmux_reserved_pdp(unit);
++  return reserved ? reserved : base + unit;
++}
++
+ typedef struct qmux_proxy qmux_proxy;
+ 
+ // ---- policy ----
+diff --git a/engine/runtime/bridges/tests/test_bridges.c b/engine/runtime/bridges/tests/test_bridges.c
+index eca7ac3..4f050d7 100644
+--- a/engine/runtime/bridges/tests/test_bridges.c
++++ b/engine/runtime/bridges/tests/test_bridges.c
+@@ -1392,10 +1392,10 @@ static int ca_transact(void *ctx, const char *service, uint32_t code, const ab_p
+   ab_reader r;
+   ab_reader_init(&r, p->data, p->size, NULL, 0);
+   char line[64] = "?";
+-  if (!strcmp(service, CA_AUDIO_FLINGER) && code == CA_CODE_SET_PARAMETERS && ab_get_token(&r, CA_FLINGER_DESCRIPTOR)) {
++  if (!strcmp(service, CA_AUDIO_FLINGER) && (code == 18 || code == 20) && ab_get_token(&r, CA_FLINGER_DESCRIPTOR)) {
+     int32_t io = ab_get_i32(&r);
+     char kv[48];
+-    if (ab_get_string(&r, kv, sizeof kv) && io == 0) snprintf(line, sizeof line, "F %s", kv);
++    if (ab_get_string(&r, kv, sizeof kv) && io == 0) snprintf(line, sizeof line, "%s %s", code == 20 ? "F20" : "F", kv);
+   } else if (!strcmp(service, CA_AUDIO_POLICY) && code == CA_CODE_SET_PHONE_STATE && ab_get_token(&r, CA_POLICY_DESCRIPTOR)) {
+     int32_t mode = ab_get_i32(&r), uid = ab_get_i32(&r);
+     snprintf(line, sizeof line, "P %d %d", (int)mode, (int)uid);
+@@ -1485,6 +1485,17 @@ static void test_callaudio(void)
+   br_callaudio_destroy(ca);
+   ca_take(got, sizeof got);
+   CHECK(!strcmp(got, "F g_call_sim_slot=0x02|F g_call_state=2|P 2 1000|F g_call_state=1|P 0 1000"));
++  ca = br_callaudio_create(&(br_callaudio_config){ .transact = ca_transact, .qcom_sessions = true });
++  br_callaudio_set(ca, 1, true, false, 1);
++  CHECK(br_callaudio_settle(ca, 2000));
++  br_callaudio_set(ca, 1, true, true, 1);
++  CHECK(br_callaudio_settle(ca, 2000));
++  br_callaudio_set(ca, 1, true, true, 0);
++  CHECK(br_callaudio_settle(ca, 2000));
++  br_callaudio_destroy(ca);
++  ca_take(got, sizeof got);
++  CHECK(!strcmp(got, "P 2 0|F20 vsid=299651072;call_state=2|F20 vsid=299651072;call_state=1|"
++                     "F20 vsid=297816064;call_state=2|F20 vsid=297816064;call_state=1|P 0 0"));
+   // The baseband with the canned endpoint makes one only when asked to; with no_call_audio never.
+   br_baseband *b = br_baseband_create(&(br_baseband_config){ .mode = BR_BB_SIM }, bb_count, NULL);
+   CHECK(br_baseband_callaudio(b) == NULL);
+diff --git a/engine/runtime/bridges/tests/test_qmux.c b/engine/runtime/bridges/tests/test_qmux.c
+index e36fcaf..4b6c85b 100755
+--- a/engine/runtime/bridges/tests/test_qmux.c
++++ b/engine/runtime/bridges/tests/test_qmux.c
+@@ -59,7 +59,7 @@ static struct { unsigned service, port, version; bool present; } msvc[] = {
+   { 2, 110, 1, true }, { 3, 89, 1, true }, { 11, 98, 1, true }, { 1, 102, 1, true }, { 5, 106, 1, true }, { 9, 87, 2, true }, { 0x24, 120, 1, true }, { 0x1a, 121, 1, true },
+ };
+ #define NSVC (sizeof msvc / sizeof *msvc)
+-typedef struct { int fdi; unsigned service; uint8_t type; uint16_t txn, msg; uint8_t tlv1[8], tlv10[8], tlv11; size_t n10, n11; } req_t;
++typedef struct { int fdi; unsigned service; uint8_t type; uint16_t txn, msg; char apn[32]; uint8_t tlv1[8], tlv10[8], tlv11; size_t n10, n11; bool profile, call_events; } req_t;
+ static req_t reqlog[512];
+ static int nreq;
+ static uint16_t wms_ack_err = 0x54;  // the error the fake modem answers WMS Send Ack with
+@@ -127,6 +127,11 @@ static void modem_request(int fdi, int fd, uint32_t port, const qmi_msg *q)
+   r->tlv11 = 0;
+   if ((v = qmi_find(q, 0x10, &n)) != NULL) { memcpy(r->tlv10, v, n < 8 ? n : 8); r->n10 = n; }
+   if ((v = qmi_find(q, 0x11, &n)) != NULL && n) { r->tlv11 = v[0]; r->n11 = n; }
++  v = qmi_find(q, 0x13, &n);
++  r->call_events = v && n == 1 && *v == 1;
++  r->profile = qmi_find(q, 0x31, NULL) != NULL;
++  v = qmi_find(q, 0x14, &n);
++  snprintf(r->apn, sizeof r->apn, "%.*s", (int)(v ? n : 0), v ? (const char *)v : "");
+   nreq++;
+   if (hold) return;
+   qmi_buf b;
+@@ -687,8 +692,8 @@ static const char *slurp(FILE *f, char *buf, size_t cap)
+ 
+ static void test_bind_and_trace(void)
+ {
+-  char path[64], text[8192];
+-  snprintf(path, sizeof path, "/tmp/test_qmux_trace.%d", (int)getpid());
++  char path[512], text[8192];
++  snprintf(path, sizeof path, "%s/test_qmux_trace.%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+   unlink(path);
+   FILE *log = tmpfile();
+   qmux_proxy_config cfg;
+@@ -846,8 +851,8 @@ static void test_endpoint_loss(void)
+   qmux_proxy_config_default(&c2);
+   c2.bind_subscription = 0;
+   p = mk(&c2);
+-  nas = get_cid(p, 3, &err);
+   base = req_count();
++  nas = get_cid(p, 3, &err);
+   CHECK(nas && wait_req(base + 1, 2000));
+   modem_service(3, false, 0);
+   msleep(50);
+@@ -1123,6 +1128,40 @@ static void test_data_settings(void)
+   pthread_mutex_lock(&mm);
+   CHECK(reqlog[base + 2].n10 == 8 && reqlog[base + 2].tlv11 == 3);
+   pthread_mutex_unlock(&mm);
++  setenv("ASOFT_DEFAULT_APN", "carrier.example", 1);
++  static const uint8_t generic[] = {0x14, 8, 0, 'i','n','t','e','r','n','e','t'};
++  static const uint8_t ims[] = {0x14, 3, 0, 'i','m','s'};
++  CHECK(call(p, 1, wds, 0x64, 0x20, generic, sizeof generic, 2000, &r) == 0);
++  CHECK(call(p, 1, wds, 0x65, 0x20, ims, sizeof ims, 2000, &r) == 0);
++  pthread_mutex_lock(&mm);
++  CHECK(!strcmp(reqlog[base + 3].apn, "carrier.example") && !strcmp(reqlog[base + 4].apn, "ims"));
++  pthread_mutex_unlock(&mm);
++  static const uint8_t internet_type[] = {0x38, 4, 0, 1, 0, 0, 0, 0x31, 1, 0, 9};
++  static const uint8_t ims_type[] = {0x38, 4, 0, 2, 0, 0, 0, 0x31, 1, 0, 7};
++  CHECK(call(p, 1, wds, 0x66, 0x20, internet_type, sizeof internet_type, 2000, &r) == 0);
++  CHECK(call(p, 1, wds, 0x67, 0x20, ims_type, sizeof ims_type, 2000, &r) == 0);
++  pthread_mutex_lock(&mm);
++  CHECK(!strcmp(reqlog[base + 5].apn, "carrier.example") && !*reqlog[base + 6].apn);
++  CHECK(!reqlog[base + 5].profile && reqlog[base + 6].profile);
++  pthread_mutex_unlock(&mm);
++  static const uint8_t profile_only[] = {0x31, 1, 0, 9};
++  CHECK(call(p, 1, wds, 0x68, 0xa2, bind, sizeof bind, 2000, &r) == 0);
++  CHECK(call(p, 1, wds, 0x69, 0x20, profile_only, sizeof profile_only, 2000, &r) == 0);
++  pthread_mutex_lock(&mm);
++  CHECK(!strcmp(reqlog[base + 8].apn, "carrier.example") && !reqlog[base + 8].profile);
++  pthread_mutex_unlock(&mm);
++  setenv("ASOFT_IMS_APN", "voice.example", 1);
++  CHECK(call(p, 1, wds, 0x70, 0x20, ims_type, sizeof ims_type, 2000, &r) == 0);
++  pthread_mutex_lock(&mm);
++  CHECK(!strcmp(reqlog[base + 9].apn, "voice.example") && !reqlog[base + 9].profile);
++  pthread_mutex_unlock(&mm);
++  static const uint8_t named_ims[] = {0x38, 4, 0, 2, 0, 0, 0, 0x14, 3, 0, 'i', 'm', 's', 0x31, 1, 0, 7};
++  CHECK(call(p, 1, wds, 0x71, 0x20, named_ims, sizeof named_ims, 2000, &r) == 0);
++  pthread_mutex_lock(&mm);
++  CHECK(!strcmp(reqlog[base + 10].apn, "voice.example") && !reqlog[base + 10].profile);
++  pthread_mutex_unlock(&mm);
++  unsetenv("ASOFT_IMS_APN");
++  unsetenv("ASOFT_DEFAULT_APN");
+   qmux_proxy_destroy(p);
+ }
+ 
+@@ -1153,6 +1192,7 @@ static void test_calls(void)
+   qmux_proxy_config cfg;
+   qmux_proxy_config_default(&cfg);
+   cfg.calls = on_calls;
++  cfg.bind_subscription = 1;
+   qmux_proxy *p = mk(&cfg);
+   uint16_t err;
+   unsigned voice = get_cid(p, 9, &err);
+@@ -1165,6 +1205,51 @@ static void test_calls(void)
+   int fd = reqlog[last].fdi;
+   CHECK(reqlog[last].service == 9 && reqlog[last].msg == 0x44);
+   pthread_mutex_unlock(&mm);
++  // Exercise simple dials against the fake transport only.
++  setenv("ASOFT_SHARED_VOICE", "1", 1);
++  static const uint8_t dial[] = {1, 10, 0, '2','0','2','5','5','5','0','1','0','0', 0x10, 1, 0, 0};
++  static const uint8_t short_code[] = {1, 3, 0, '1','2','3'};
++  CHECK(call(p, 9, voice, 0x12, 0x20, dial, sizeof dial, 2000, &r) == 0);
++  CHECK(call(p, 9, voice, 0x13, 0x20, short_code, sizeof short_code, 2000, &r) == 0);
++  pthread_mutex_lock(&mm);
++  CHECK(reqlog[last + 1].n10 == 1 && reqlog[last + 1].tlv10[0] == 0 && !reqlog[last + 2].n10);
++  pthread_mutex_unlock(&mm);
++  setenv("ASOFT_IMS_APN", "voice.example", 1);
++  uint8_t emergency[sizeof dial + 4];
++  memcpy(emergency, dial, sizeof dial);
++  memcpy(emergency + sizeof dial, (uint8_t[]){0x14, 1, 0, 1}, 4);
++  CHECK(call(p, 9, voice, 0x24, 0x20, dial, sizeof dial, 2000, &r) == 0);
++  CHECK(call(p, 9, voice, 0x25, 0x20, emergency, sizeof emergency, 2000, &r) == 0);
++  pthread_mutex_lock(&mm);
++  CHECK(reqlog[last + 3].tlv10[0] == 0 && reqlog[last + 4].tlv10[0] == 0);
++  pthread_mutex_unlock(&mm);
++  unsetenv("ASOFT_IMS_APN");
++  unsigned query = get_cid(p, 9, &err);
++  CHECK(query && query != voice);
++  CHECK(call(p, 9, query, 0x15, 0x44, bind1, sizeof bind1, 2000, &r) == 0);
++  int query_last = req_count() - 1;
++  pthread_mutex_lock(&mm);
++  int query_fd = reqlog[query_last].fdi;
++  CHECK(query_fd != fd);
++  pthread_mutex_unlock(&mm);
++  unsigned peer = get_cid(p, 9, &err);
++  CHECK(peer && peer != query);
++  CHECK(call(p, 9, peer, 0x16, 0x44, bind1, sizeof bind1, 2000, &r) == 0);
++  CHECK(call(p, 9, peer, 0x17, 0x40, NULL, 0, 2000, &r) == 0 && r.cid == peer);
++  int peer_last = req_count() - 1;
++  pthread_mutex_lock(&mm);
++  CHECK(reqlog[peer_last].fdi == query_fd);
++  pthread_mutex_unlock(&mm);
++  static const uint8_t no_calls[] = {0x13, 1, 0, 0};
++  CHECK(call(p, 9, peer, 0x18, 3, no_calls, sizeof no_calls, 2000, &r) == 0);
++  CHECK(call(p, 9, query, 0x19, 3, NULL, 0, 2000, &r) == 0);
++  int reg_last = req_count() - 1;
++  pthread_mutex_lock(&mm);
++  CHECK(reqlog[reg_last].call_events && reqlog[reg_last - 1].call_events);
++  pthread_mutex_unlock(&mm);
++  CHECK(release_cid(p, 9, peer) == 0);
++  CHECK(release_cid(p, 9, query) == 0);
++  unsetenv("ASOFT_SHARED_VOICE");
+   // One call in conversation, UMTS, mobile originated (the S25's trace, 2026-11-17 10:2x).
+   static const uint8_t one[] = { 0x01, 8, 0, 1,   1, 3, 0, 1, 3, 0, 0,   0x10, 3, 0, 1, 1, 0 };
+   int before = calls_seen(NULL);
+@@ -1191,6 +1276,17 @@ static void test_calls(void)
+   modem_indicate_tlvs(fd, 9, 0x2e, none, sizeof none);
+   CHECK(pop(&r, 1000) && msg_of(&r) == 0x2e);
+   CHECK(calls_seen(&c) == before + 3 && c.n == 0 && c.subscription == 1);
++  setenv("ASOFT_SHARED_VOICE", "1", 1);
++  static const uint8_t ims[] = { 1, 15, 0, 2, 1, 3, 2, 1, 4, 0, 0, 2, 2, 2, 2, 4, 0, 0 };
++  modem_indicate_tlvs(fd, 9, 0x2e, ims, sizeof ims);
++  CHECK(pop(&r, 1000) && msg_of(&r) == 0x2e);
++  uint8_t expected[sizeof ims];
++  memcpy(expected, ims, sizeof ims);
++  expected[6] = expected[13] = 0;
++  expected[8] = expected[15] = 3;
++  CHECK(!memcmp(r.sdu + 7, expected, sizeof expected));
++  CHECK(calls_seen(&c) == before + 4 && c.n == 2 && c.call[0].state == 3 && c.call[1].direction == 2);
++  unsetenv("ASOFT_SHARED_VOICE");
+   qmux_proxy_destroy(p);
+ }
+ 
+@@ -1227,6 +1323,15 @@ static void test_wms_ack(void)
+ 
+ int main(void)
+ {
++  unsetenv("ASOFT_PDP0");
++  unsetenv("ASOFT_PDP1");
++  CHECK(qmux_netdev(1, 7) == 8);
++  setenv("ASOFT_PDP0", "2", 1);
++  CHECK(qmux_netdev(0, 7) == 2 && qmux_netdev(1, 7) == 8);
++  unsetenv("ASOFT_PDP0");
++  setenv("ASOFT_PDP1", "1", 1);
++  CHECK(qmux_netdev(1, 7) == 1 && qmux_netdev(0, 7) == 7);
++  unsetenv("ASOFT_PDP1");
+   setvbuf(stdout, NULL, _IOLBF, 0);
+   pthread_t th;
+   pthread_create(&th, NULL, modem, NULL);
+diff --git a/engine/runtime/bridges/tests/test_wifi.c b/engine/runtime/bridges/tests/test_wifi.c
+index 22a2c05..a7c5a40 100755
+--- a/engine/runtime/bridges/tests/test_wifi.c
++++ b/engine/runtime/bridges/tests/test_wifi.c
+@@ -75,6 +75,8 @@ static void test_frames(void)
+   f[13] = 0xb5;
+   CHECK(!br_wifi_to_radio(f, 60, mac) && !br_wifi_to_guest(f, 60, mac));   // the station's own messages never cross
+   f[12] = 0x08; f[13] = 0x00;
++  CHECK(!br_wifi_to_guest(f, 60, mac));                                    // our broadcast reflected by the AP
++  f[6] ^= 4;                                                              // a different sending station
+   CHECK(br_wifi_to_guest(f, 60, mac));                                     // broadcast
+   memcpy(f, "\x33\x33\x00\x00\x00\x01", 6);
+   CHECK(br_wifi_to_guest(f, 60, mac));                                     // multicast (IPv6 all nodes)
+@@ -83,6 +85,12 @@ static void test_frames(void)
+   f[5] ^= 1;
+   CHECK(!br_wifi_to_guest(f, 60, mac) && !br_wifi_to_guest(f, 10, mac) && !br_wifi_to_radio(f, 1515, mac));
+ 
++  uint8_t partial[] = {0xff, 0xff, 0x12, 0x34, 0x05, 0x67, 0x89};
++  CHECK(br_wifi_finish_checksum(partial, sizeof partial, 2, 2));
++  CHECK(partial[4] == 0x5f && partial[5] == 0x64);
++  CHECK(!br_wifi_finish_checksum(partial, sizeof partial, 3, 3));
++  CHECK(!br_wifi_finish_checksum(partial, sizeof partial, 8, 0));
++
+   // A DHCP OFFER (server to client) and a DISCOVER; a frame that is UDP but not DHCP; one cut inside its options.
+   static uint8_t d[14 + 20 + 8 + 240 + 16];
+   memset(d, 0, sizeof d);
+@@ -577,20 +585,28 @@ static void test_security(void)
+   n = 6 + rsn(ies + 6, (const uint8_t[]){ 4 }, 1, (const uint8_t[]){ 2 }, 1, 0x000c);
+   br_wifi_security_parse(ies, n, &s);
+   CHECK(s.rsn && s.psk && s.ccmp && !s.sae && !s.wpa && !s.tkip && !s.pmf_capable && !s.pmf_required);
+-  CHECK(br_wifi_plan_join(&pass, &s, &plan) == 0 && plan.key_mgmt == (KM_WPA_PSK | KM_WPA_PSK_SHA256) && plan.proto == PROTO_RSN && plan.psk_passphrase &&
+-        !plan.psk_raw && !plan.sae_password && !plan.set_pmf && !plan.scan_ssid && plan.pairwise == (PC_CCMP | PC_GCMP_128 | PC_GCMP_256));
+-  CHECK(br_wifi_plan_join(&raw, &s, &plan) == 0 && plan.psk_raw && !plan.psk_passphrase && plan.key_mgmt == (KM_WPA_PSK | KM_WPA_PSK_SHA256));
++  CHECK(br_wifi_plan_join(&pass, &s, &plan) == 0 && plan.key_mgmt == KM_WPA_PSK && plan.proto == PROTO_RSN && plan.psk_passphrase &&
++        !plan.psk_raw && !plan.sae_password && !plan.set_pmf && !plan.scan_ssid && plan.pairwise == PC_CCMP && plan.group == GC_CCMP);
++  CHECK(br_wifi_plan_join(&raw, &s, &plan) == 0 && plan.psk_raw && !plan.psk_passphrase && plan.key_mgmt == KM_WPA_PSK);
++  n = 6 + rsn(ies + 6, (const uint8_t[]){ 4 }, 1, (const uint8_t[]){ 6 }, 1, 0x00c0);
++  br_wifi_security_parse(ies, n, &s);
++  CHECK(br_wifi_plan_join(&raw, &s, &plan) == 0 && plan.key_mgmt == KM_WPA_PSK_SHA256 && plan.require_pmf);
++  n = 6 + rsn(ies + 6, (const uint8_t[]){ 8 }, 1, (const uint8_t[]){ 4 }, 1, 0);
++  br_wifi_security_parse(ies, n, &s);
++  CHECK(br_wifi_plan_join(&raw, &s, &plan) == 0 && plan.key_mgmt == KM_FT_PSK &&
++        plan.pairwise == PC_GCMP_128 && plan.group == GC_CCMP);
+   // WPA3 only: SAE, management frame protection required.
+   n = 6 + rsn(ies + 6, (const uint8_t[]){ 4 }, 1, (const uint8_t[]){ 8 }, 1, 0x00cc);
+   br_wifi_security_parse(ies, n, &s);
+   CHECK(s.sae && !s.psk && s.pmf_capable && s.pmf_required);
+   CHECK(br_wifi_plan_join(&pass, &s, &plan) == 0 && plan.key_mgmt == KM_SAE && plan.sae_password && plan.set_pmf && plan.require_pmf && !plan.psk_passphrase);
++  CHECK(plan.pairwise == PC_CCMP && plan.group == GC_CCMP);
+   CHECK(br_wifi_plan_join(&raw, &s, &plan) == -EINVAL);                    // a WPA2 key cannot open it
+   // WPA2/WPA3 transition: the passphrase as WPA2.
+   n = 6 + rsn(ies + 6, (const uint8_t[]){ 4 }, 1, (const uint8_t[]){ 2, 8 }, 2, 0x008c);
+   br_wifi_security_parse(ies, n, &s);
+   CHECK(s.sae && s.psk && s.pmf_capable && !s.pmf_required);
+-  CHECK(br_wifi_plan_join(&pass, &s, &plan) == 0 && plan.psk_passphrase && plan.key_mgmt == (KM_WPA_PSK | KM_WPA_PSK_SHA256) && !plan.set_pmf);
++  CHECK(br_wifi_plan_join(&pass, &s, &plan) == 0 && plan.psk_passphrase && plan.key_mgmt == KM_WPA_PSK && !plan.set_pmf);
+   // WPA (version 1) with TKIP beside WPA2: both protocols and TKIP allowed.
+   n = 6 + rsn(ies + 6, (const uint8_t[]){ 2, 4 }, 2, (const uint8_t[]){ 2 }, 1, 0);
+   static const uint8_t wpa1[] = { 221, 22, 0x00, 0x50, 0xf2, 1, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2 };
+diff --git a/engine/runtime/bridges/wifi/frames.c b/engine/runtime/bridges/wifi/frames.c
+index 52343b1..c118eb8 100755
+--- a/engine/runtime/bridges/wifi/frames.c
++++ b/engine/runtime/bridges/wifi/frames.c
+@@ -26,7 +26,9 @@ bool br_wifi_to_radio(const uint8_t *frame, size_t length, const uint8_t mac[6])
+ 
+ bool br_wifi_to_guest(const uint8_t *frame, size_t length, const uint8_t mac[6])
+ {
+-  if (length < 14) return false;
++  // Some WLAN firmware returns our broadcast packets on the RX path even
++  // with PACKET_IGNORE_OUTGOING. They must not enter guest ARP or IPv6 DAD.
++  if (length < 14 || !memcmp(frame + 6, mac, 6)) return false;
+   const uint16_t type = br_wifi_ethertype(frame, length);
+   if (type == 0x888e || type == BR_WIFI_CONTROL_TYPE) return false;
+   const bool group = frame[0] & 1;
+@@ -46,6 +48,15 @@ static uint32_t add(uint32_t sum, const uint8_t *data, size_t length)
+   return sum;
+ }
+ 
++// CHECKSUM_PARTIAL includes the pseudo-header seed at start + offset.
++bool br_wifi_finish_checksum(uint8_t *frame, size_t length, size_t start, size_t offset)
++{
++  if (start > length || length - start < 2 || offset > length - start - 2) return false;
++  uint16_t sum = fold(add(0, frame + start, length - start));
++  put16(frame + start + offset, sum ? sum : 0xffff);
++  return true;
++}
++
+ // The checksums of one IPv4 or IPv6 TCP segment: IPv4 header (when IPv4) and TCP over the pseudo-header.
+ static void tcp_checksums(uint8_t *l3, bool v6, size_t l3_len, size_t tcp_len)
+ {
+diff --git a/engine/runtime/bridges/wifi/station.c b/engine/runtime/bridges/wifi/station.c
+index 24a3cb8..ecab22b 100644
+--- a/engine/runtime/bridges/wifi/station.c
++++ b/engine/runtime/bridges/wifi/station.c
+@@ -228,8 +228,20 @@ void br_wifi_station_message(br_wifi_station *s, const uint8_t *frame, size_t le
+     pthread_mutex_lock(&s->lock);
+     for (unsigned i = 0; i < s->nscan; i++)
+       if (s->scan[i].bss.ssid_length == j.ssid_length && !memcmp(s->scan[i].bss.ssid, j.ssid, j.ssid_length) &&
++          ((j.bssid[0] & 1) || !memcmp(j.bssid, (uint8_t[6]){0}, 6) || !memcmp(s->scan[i].bss.bssid, j.bssid, 6)) &&
+           (!found || s->scan[i].bss.signal_dbm > found->bss.signal_dbm)) found = &s->scan[i];
+-    if (found) { known = *found; s->current = known; } else { memset(&s->current, 0, sizeof s->current); s->current.bss.ssid_length = j.ssid_length; memcpy(s->current.bss.ssid, j.ssid, j.ssid_length); }
++    if (found) {
++      // Let the supplicant try another radio of this ESS if the selected radio
++      // refuses association. Its network configuration still enforces the AKM and ciphers.
++      for (unsigned i = 0; i < s->nscan; i++) {
++        const struct ow_bss *b = &s->scan[i].bss;
++        if (b->ssid_length == j.ssid_length && !memcmp(b->ssid, j.ssid, j.ssid_length) &&
++            memcmp(b->bssid, found->bss.bssid, 6) && (b->capability & 0x10) == (found->bss.capability & 0x10)) {
++          memset(j.bssid, 0, sizeof j.bssid);
++          break;
++        }
++      }
++      known = *found; s->current = known; } else { memset(&s->current, 0, sizeof s->current); s->current.bss.ssid_length = j.ssid_length; memcpy(s->current.bss.ssid, j.ssid, j.ssid_length); }
+     s->joining = true;
+     s->joined = false;
+     pthread_mutex_unlock(&s->lock);
+diff --git a/engine/runtime/bridges/wifi/supplicant.c b/engine/runtime/bridges/wifi/supplicant.c
+index 692ae58..4704e50 100755
+--- a/engine/runtime/bridges/wifi/supplicant.c
++++ b/engine/runtime/bridges/wifi/supplicant.c
+@@ -20,6 +20,19 @@
+ #include <unistd.h>
+ 
+ // ---- what a network asks for --------------------------------------------------------------------
++// The group and pairwise masks use the same bits for these four ciphers.
++static uint32_t cipher_mask(const uint8_t *suite, bool wpa1)
++{
++  if (memcmp(suite, wpa1 ? "\x00\x50\xf2" : "\x00\x0f\xac", 3)) return 0;
++  switch (suite[3]) {
++  case 2: return PC_TKIP;
++  case 4: return PC_CCMP;
++  case 8: return wpa1 ? 0 : PC_GCMP_128;
++  case 9: return wpa1 ? 0 : PC_GCMP_256;
++  default: return 0;
++  }
++}
++
+ static void suites(const uint8_t *p, size_t count, bool wpa1, br_wifi_security *out, bool akm)
+ {
+   static const uint8_t rsn_oui[3] = { 0x00, 0x0f, 0xac }, wpa_oui[3] = { 0x00, 0x50, 0xf2 };
+@@ -27,12 +40,14 @@ static void suites(const uint8_t *p, size_t count, bool wpa1, br_wifi_security *
+     if (memcmp(p, wpa1 ? wpa_oui : rsn_oui, 3)) continue;
+     const uint8_t t = p[3];
+     if (akm) {
+-      if (t == 2 || t == 4) out->psk = true;                     // PSK, FT-PSK
++      if (t == 2) out->psk = true;
++      else if (t == 4 && !wpa1) out->ft_psk = true;
+       else if (t == 6) out->psk_sha256 = true;
+       else if (!wpa1 && (t == 8 || t == 9 || t == 24 || t == 25)) out->sae = true;   // SAE, FT-SAE and their extended-key kinds
+       else if (!wpa1 && t == 18) out->owe = true;
+       else if (t == 1 || t == 3 || t == 5 || t == 11 || t == 12 || t == 13) out->eap = true;
+     } else {
++      out->pairwise_mask |= cipher_mask(p, wpa1);
+       if (t == 2) out->tkip = true;
+       else if (t == 4) out->ccmp = true;
+       else if (!wpa1 && (t == 8 || t == 9)) out->gcmp = true;
+@@ -44,6 +59,7 @@ static void suites(const uint8_t *p, size_t count, bool wpa1, br_wifi_security *
+ static void rsn_body(const uint8_t *p, size_t n, bool wpa1, br_wifi_security *out)
+ {
+   if (n < 8) return;
++  out->group_mask |= cipher_mask(p + 2, wpa1);
+   size_t at = 6;
+   size_t count = (size_t)(p[at] | p[at + 1] << 8);
+   at += 2;
+@@ -97,7 +113,7 @@ int br_wifi_plan_join(const struct ow_join *join, const br_wifi_security *seen,
+   plan->proto = PROTO_RSN;
+   plan->pairwise = PC_CCMP | PC_GCMP_128 | PC_GCMP_256;
+   plan->group = GC_CCMP | GC_GCMP_128 | GC_GCMP_256;
+-  const bool sae_only = seen && seen->sae && !seen->psk && !seen->psk_sha256;
++  const bool sae_only = seen && seen->sae && !seen->psk && !seen->ft_psk && !seen->psk_sha256;
+   if (join->key_raw) {
+     if (join->key_length != 32) return -EINVAL;
+     if (sae_only || join->security == OW_SECURITY_SAE) return -EINVAL;   // WPA3 needs the password itself
+@@ -107,18 +123,27 @@ int br_wifi_plan_join(const struct ow_join *join, const br_wifi_security *seen,
+     plan->key_mgmt = KM_SAE;
+     plan->sae_password = true;
+     plan->set_pmf = plan->require_pmf = true;
++    if (seen && (seen->pairwise_mask & plan->pairwise)) plan->pairwise &= seen->pairwise_mask;
++    if (seen && (seen->group_mask & plan->group)) plan->group &= seen->group_mask;
+     plan->kind = "WPA3 (SAE)";
+     return 0;
+   } else {
+     plan->psk_passphrase = true;
+     plan->kind = seen && seen->sae ? "WPA2 (passphrase; the network also offers WPA3)" : "WPA2 (passphrase)";
+   }
+-  plan->key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256;
+-  if (!seen || seen->wpa || seen->tkip) {                          // an old network, or one not seen: WPA and TKIP allowed too
++  if (seen && seen->rsn && (seen->psk || seen->ft_psk || seen->psk_sha256)) {
++    plan->key_mgmt = (seen->psk ? KM_WPA_PSK : 0) | (seen->ft_psk ? KM_FT_PSK : 0) | (seen->psk_sha256 ? KM_WPA_PSK_SHA256 : 0);
++    plan->set_pmf = plan->require_pmf = seen->pmf_required;
++  } else {
++    plan->key_mgmt = KM_WPA_PSK | KM_WPA_PSK_SHA256;
++  }
++  if (!seen || seen->wpa) {                          // an old network, or one not seen: WPA and TKIP allowed too
+     plan->proto |= PROTO_WPA;
+     plan->pairwise |= PC_TKIP;
+     plan->group |= GC_TKIP;
+   }
++  if (seen && seen->pairwise_mask) plan->pairwise = seen->pairwise_mask;
++  if (seen && seen->group_mask) plan->group = seen->group_mask;
+   return 0;
+ }
+ 
+@@ -255,7 +280,8 @@ static void callback(br_supplicant *s, const sup_event *e)
+                      event == BR_SUPPLICANT_JOIN_FAILED ? ": the key was refused" : "");
+     break;
+   case CB_ASSOCIATION_REJECTED:
+-    if (s->joining && !e->timed_out) {
++    // The supplicant may retry an AP or another BSS before the existing join deadline.
++    if (s->joining && !e->timed_out && (e->code == 13 || e->code == 14 || e->code == 15)) {
+       s->joining = false; event = BR_SUPPLICANT_JOIN_FAILED; code = e->code;
+       status = s->keyed && (e->code == 13 || e->code == 14 || e->code == 15) ? OW_JOIN_AUTH : OW_JOIN_REJECTED;
+     }
+@@ -385,6 +411,11 @@ static int connect_service(br_supplicant *s, unsigned wait_ms)
+   s->iface = t.handle;
+   s->have_iface = true;
+   if (!s->fn) return 0;
++  const char *country = getenv("ASOFT_WIFI_COUNTRY");
++  if (country && strlen(country) == 2 && country[0] >= 'A' && country[0] <= 'Z' && country[1] >= 'A' && country[1] <= 'Z') {
++    sup_parcel_bytes(&p, SUP_STA_IFACE, (const uint8_t *)country, 2);
++    (void)call(s, s->iface, STA_SET_COUNTRY_CODE, &p, "setCountryCode");
++  }
+   sup_parcel_callback(&p, CALLBACK_OBJECT);
+   rc = call(s, s->iface, STA_REGISTER_CALLBACK, &p, "registerCallback (can the supplicant call into this domain? look for avc denials "
+                                                     "with scontext=...hal_wifi_supplicant in dmesg)");
+@@ -479,7 +510,7 @@ int br_supplicant_leave(br_supplicant *s)
+   return rc;
+ }
+ 
+-int br_supplicant_join(br_supplicant *s, const struct ow_join *join, const uint8_t *ies, size_t ie_length)
++static int configured_join(br_supplicant *s, const struct ow_join *join, const uint8_t *ies, size_t ie_length)
+ {
+   ab_parcel p;
+   br_wifi_security seen;
+@@ -495,6 +526,8 @@ int br_supplicant_join(br_supplicant *s, const struct ow_join *join, const uint8
+     br_log(0, "wifi: join: the network is WPA3 only and iOS gave a WPA2 key, not the password: not joined");
+     return rc;
+   }
++  br_log(1, "wifi: join parameters: scan=%s akm=0x%x pairwise=0x%x group=0x%x pmf-required=%u",
++         ies ? "matched" : "unmatched", plan.key_mgmt, plan.pairwise, plan.group, plan.require_pmf);
+   (void)br_supplicant_leave(s);                        // one network at a time
+   struct taken t = { .s = s };
+   int32_t specific = 0;
+@@ -508,17 +541,30 @@ int br_supplicant_join(br_supplicant *s, const struct ow_join *join, const uint8
+   const uint32_t n = s->network;
+ #define STEP(code, what) do { if (!rc) rc = call(s, n, code, &p, what); } while (0)
+   if (!rc) { sup_parcel_bytes(&p, SUP_STA_NETWORK, join->ssid, join->ssid_length); STEP(NET_SET_SSID, "setSsid"); }
++  if (!rc && !(join->bssid[0] & 1) && memcmp(join->bssid, (uint8_t[6]){0}, 6)) {
++    sup_parcel_bytes(&p, SUP_STA_NETWORK, join->bssid, 6); STEP(NET_SET_BSSID, "setBssid");
++  }
+   if (!rc) { sup_parcel_i32(&p, SUP_STA_NETWORK, (int32_t)plan.key_mgmt); STEP(NET_SET_KEY_MGMT, "setKeyMgmt"); }
+   if (!rc && plan.proto) { sup_parcel_i32(&p, SUP_STA_NETWORK, (int32_t)plan.proto); STEP(NET_SET_PROTO, "setProto"); }
+   if (!rc && plan.pairwise) { sup_parcel_i32(&p, SUP_STA_NETWORK, (int32_t)plan.pairwise); STEP(NET_SET_PAIRWISE_CIPHER, "setPairwiseCipher"); }
+   if (!rc && plan.group) { sup_parcel_i32(&p, SUP_STA_NETWORK, (int32_t)plan.group); STEP(NET_SET_GROUP_CIPHER, "setGroupCipher"); }
++  if (!rc && (plan.psk_raw || plan.psk_passphrase)) {
++    // WPA2-PSK uses 802.11 Open System authentication before the key handshake.
++    sup_parcel_i32(&p, SUP_STA_NETWORK, 1);
++    STEP(NET_SET_AUTH_ALG, "setAuthAlg");
++  }
++  if (!rc && (plan.psk_raw || plan.psk_passphrase)) {
++    sup_parcel_i32(&p, SUP_STA_NETWORK, 0);
++    (void)call(s, n, NET_SET_PROACTIVE_KEY_CACHING, &p, "setProactiveKeyCaching");
++  }
+   if (!rc && plan.set_pmf) { sup_parcel_i32(&p, SUP_STA_NETWORK, plan.require_pmf); STEP(NET_SET_REQUIRE_PMF, "setRequirePmf"); }
+   if (!rc && plan.scan_ssid) { sup_parcel_i32(&p, SUP_STA_NETWORK, 1); STEP(NET_SET_SCAN_SSID, "setScanSsid"); }
+   if (!rc && (plan.psk_passphrase || plan.sae_password)) {
+     char text[64];
+     memcpy(text, join->key, join->key_length);
+     text[join->key_length] = 0;
+-    sup_parcel_string(&p, SUP_STA_NETWORK, text);
++    sup_parcel_empty(&p, SUP_STA_NETWORK);
++    ab_put_utf8(&p, text);
+     memset(text, 0, sizeof text);
+     STEP(plan.sae_password ? NET_SET_SAE_PASSWORD : NET_SET_PSK_PASSPHRASE, plan.sae_password ? "setSaePassword" : "setPskPassphrase");
+     ab_wipe(&p);
+@@ -581,6 +627,39 @@ int br_supplicant_status(br_supplicant *s, uint8_t mac[6], int32_t *networks, un
+   return 0;
+ }
+ 
++// The guest can provide a WPA2-derived key even when the station needs an SAE password.
++int br_supplicant_join(br_supplicant *s, const struct ow_join *join, const uint8_t *ies, size_t ie_length)
++{
++  if (join->security == OW_SECURITY_OPEN || !join->key_length) return configured_join(s, join, ies, ie_length);
++  FILE *f = fopen("/data/session/wifi.sae", "rb");
++  if (!f) {
++    br_log(1, "wifi: no saved password profile available for this join");
++    return configured_join(s, join, ies, ie_length);
++  }
++  uint8_t record[98];
++  size_t n = fread(record, 1, sizeof record, f);
++  bool valid = !ferror(f) && n >= 2 && record[0] == join->ssid_length &&
++      record[0] > 0 && record[0] <= 32 && record[1] >= 8 && record[1] <= 63 &&
++      n == (size_t)(2 + record[0] + record[1]) && !memcmp(join->ssid, record + 2, record[0]);
++  fclose(f);
++  struct ow_join sae;
++  if (valid) {
++    sae = *join;
++    sae.key_raw = 0;
++    br_wifi_security seen = {0};
++    if (ies) br_wifi_security_parse(ies, ie_length, &seen);
++    sae.security = !ies || seen.sae ? OW_SECURITY_SAE : OW_SECURITY_AUTO;
++    sae.key_length = record[1];
++    memcpy(sae.key, record + 2 + record[0], sae.key_length);
++    memset(sae.bssid, 0, sizeof sae.bssid);
++  }
++  br_log(1, "wifi: saved password profile %s", valid ? "matches the selected network" : "does not match this join");
++  for (size_t i = 0; i < sizeof record; i++) ((volatile uint8_t *)record)[i] = 0;
++  int rc = configured_join(s, valid ? &sae : join, ies, ie_length);
++  if (valid) for (size_t i = 0; i < sizeof sae; i++) ((volatile uint8_t *)&sae)[i] = 0;
++  return rc;
++}
++
+ void br_supplicant_close(br_supplicant *s)
+ {
+   if (!s) return;
+diff --git a/engine/runtime/bridges/wifi/supplicant.h b/engine/runtime/bridges/wifi/supplicant.h
+index c93df26..c023572 100755
+--- a/engine/runtime/bridges/wifi/supplicant.h
++++ b/engine/runtime/bridges/wifi/supplicant.h
+@@ -22,15 +22,15 @@
+ // Transaction codes: the place of each method in the frozen version 2 .aidl files (the first is 1).
+ enum { SM_GET_SERVICE = 1 };                                                     // IServiceManager.getService
+ enum { SUP_ADD_STA_INTERFACE = 2, SUP_GET_DEBUG_LEVEL = 3, SUP_GET_STA_INTERFACE = 5, SUP_REMOVE_INTERFACE = 10 };
+-enum { STA_ADD_NETWORK = 3, STA_DISCONNECT = 6, STA_GET_MAC_ADDRESS = 15, STA_GET_NAME = 16, STA_LIST_NETWORKS = 26, STA_REGISTER_CALLBACK = 29,
++enum { STA_SET_COUNTRY_CODE = 39, STA_ADD_NETWORK = 3, STA_DISCONNECT = 6, STA_GET_MAC_ADDRESS = 15, STA_GET_NAME = 16, STA_LIST_NETWORKS = 26, STA_REGISTER_CALLBACK = 29,
+        STA_REMOVE_NETWORK = 35, STA_GET_SIGNAL_POLL_RESULTS = 62 };
+-enum { NET_GET_ID = 25, NET_SELECT = 45, NET_SET_GROUP_CIPHER = 72, NET_SET_KEY_MGMT = 75, NET_SET_PAIRWISE_CIPHER = 77, NET_SET_PROTO = 80,
++enum { NET_GET_ID = 25, NET_SELECT = 45, NET_SET_AUTH_ALG = 52, NET_SET_BSSID = 53, NET_SET_GROUP_CIPHER = 72, NET_SET_KEY_MGMT = 75, NET_SET_PAIRWISE_CIPHER = 77, NET_SET_PROACTIVE_KEY_CACHING = 79, NET_SET_PROTO = 80,
+        NET_SET_PSK = 81, NET_SET_PSK_PASSPHRASE = 82, NET_SET_REQUIRE_PMF = 83, NET_SET_SAE_H2E_MODE = 84, NET_SET_SAE_PASSWORD = 85,
+        NET_SET_SCAN_SSID = 87, NET_SET_SSID = 88 };
+ enum { CB_ASSOCIATION_REJECTED = 2, CB_AUTHENTICATION_TIMEOUT = 3, CB_DISCONNECTED = 7, CB_NETWORK_NOT_FOUND = 21, CB_STATE_CHANGED = 24,
+        CB_BSS_FREQUENCY_CHANGED = 33, CB_SUPPLICANT_STATE_CHANGED = 34 };
+ // KeyMgmtMask, ProtoMask, PairwiseCipherMask, GroupCipherMask
+-enum { KM_WPA_PSK = 1 << 1, KM_NONE = 1 << 2, KM_WPA_PSK_SHA256 = 1 << 8, KM_SAE = 1 << 10, KM_OWE = 1 << 22 };
++enum { KM_WPA_PSK = 1 << 1, KM_NONE = 1 << 2, KM_FT_PSK = 1 << 6, KM_WPA_PSK_SHA256 = 1 << 8, KM_SAE = 1 << 10, KM_OWE = 1 << 22 };
+ enum { PROTO_WPA = 1 << 0, PROTO_RSN = 1 << 1 };
+ enum { PC_TKIP = 1 << 3, PC_CCMP = 1 << 4, PC_GCMP_128 = 1 << 6, PC_GCMP_256 = 1 << 8 };
+ enum { GC_TKIP = 1 << 3, GC_CCMP = 1 << 4, GC_GCMP_128 = 1 << 6, GC_GCMP_256 = 1 << 8 };
+@@ -42,7 +42,8 @@ enum { ST_DISCONNECTED = 0, ST_IFACE_DISABLED = 1, ST_INACTIVE = 2, ST_SCANNING
+ // What a BSS's information elements offer.
+ typedef struct {
+   bool rsn, wpa;                 // an RSN element; a WPA (version 1) element
+-  bool psk, psk_sha256, sae, owe, eap;
++  uint32_t pairwise_mask, group_mask;
++  bool psk, ft_psk, psk_sha256, sae, owe, eap;
+   bool tkip, ccmp, gcmp;         // pairwise ciphers
+   bool pmf_capable, pmf_required;
+ } br_wifi_security;
+diff --git a/engine/runtime/bridges/wifi/wifi.h b/engine/runtime/bridges/wifi/wifi.h
+index 265fb8b..fbd9339 100644
+--- a/engine/runtime/bridges/wifi/wifi.h
++++ b/engine/runtime/bridges/wifi/wifi.h
+@@ -28,6 +28,7 @@ bool br_wifi_to_guest(const uint8_t *frame, size_t length, const uint8_t mac[6])
+ // frame (IPv4 or IPv6) cut into segments of at most mss payload bytes with their checksums made again. fn gets each
+ // frame. Returns the frames given (0: the frame was too long and not TCP: dropped).
+ typedef void (*br_wifi_segment_fn)(void *ctx, const uint8_t *frame, size_t length);
++bool br_wifi_finish_checksum(uint8_t *frame, size_t length, size_t start, size_t offset);
+ size_t br_wifi_segment(const uint8_t *frame, size_t length, uint16_t mss, bool coalesced, br_wifi_segment_fn fn, void *ctx);
+ 
+ // A DHCP message as the log names it (frames.c): whose it is (the client's hardware address), what it asks or gives.
+diff --git a/engine/runtime/bridges/wifi/wlan.c b/engine/runtime/bridges/wifi/wlan.c
+index 14e864d..53b6fae 100755
+--- a/engine/runtime/bridges/wifi/wlan.c
++++ b/engine/runtime/bridges/wifi/wlan.c
+@@ -377,6 +377,17 @@ static int radio_join(void *ctx, const struct ow_join *j, const br_wifi_bss *bss
+   struct br_wlan *w = ctx;
+   if (!w->supplicant) return -ENODEV;
+   w->joined = false;
++  // A guest join creates a fresh supplicant network. Old firmware PMKIDs for wlan0
++  // can otherwise be offered before that network completes its first handshake.
++  if (j->key_length) {
++    uint8_t attrs[16];
++    size_t len = 0;
++    uint32_t index = (uint32_t)w->ifindex;
++    put_attr(attrs, &len, NL80211_ATTR_IFINDEX, &index, sizeof index);
++    int flush = genl_request(w, NL80211_CMD_FLUSH_PMKSA, NLM_F_ACK, attrs, len, w->family);
++    if (!flush) flush = genl_replies(w, NULL, NULL);
++    br_log(1, "wifi: clear cached station PMKIDs before join: %s", flush ? strerror(-flush) : "done");
++  }
+   int rc = br_supplicant_join(w->supplicant, j, bss ? bss->ies : NULL, bss ? bss->bss.ie_length : 0);
+   w->joining = rc == 0;
+   if (!rc) w->join_deadline = after_ms(JOIN_TIMEOUT_MS);
+@@ -523,12 +534,17 @@ static void *frames_loop(void *arg)
+     if (got < (ssize_t)(sizeof(struct virtio_net_hdr) + 14)) continue;
+     struct virtio_net_hdr h;
+     memcpy(&h, buffer, sizeof h);
+-    const uint8_t *frame = buffer + sizeof h;
++    uint8_t *frame = buffer + sizeof h;
+     size_t length = (size_t)got - sizeof h;
+     if (!br_wifi_to_guest(frame, length, w->mac)) continue;
+     say_dhcp(w, frame, length, false);
+     // A frame the receive path coalesced (GRO was on, or came back on) has no checksum of its own any more.
+-    const bool coalesced = h.gso_type != VIRTIO_NET_HDR_GSO_NONE || (h.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM);
++    const bool coalesced = h.gso_type != VIRTIO_NET_HDR_GSO_NONE;
++    if (!coalesced && (h.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) &&
++        !br_wifi_finish_checksum(frame, length, h.csum_start, h.csum_offset)) {
++      w->rx_dropped++;
++      continue;
++    }
+     size_t n = br_wifi_segment(frame, length, h.gso_type != VIRTIO_NET_HDR_GSO_NONE ? h.gso_size : 1448, coalesced, deliver, w);
+     if (!n) w->rx_dropped++;
+     else { w->rx_frames += n; if (n > 1) w->segmented++; }
+diff --git a/engine/runtime/loader/include/xnuloader/machine.h b/engine/runtime/loader/include/xnuloader/machine.h
+index 8803cb2..8da248d 100644
+--- a/engine/runtime/loader/include/xnuloader/machine.h
++++ b/engine/runtime/loader/include/xnuloader/machine.h
+@@ -41,6 +41,8 @@ typedef struct {
+   const char *psci_method;                // "hvc" or "smc"
+   xl_device   dev[XL_MAX_DEVICES];
+   unsigned    ndev;
++  bool camera_front, camera_rear;
++  const char *camera_model;
+   uint64_t    cpufreq_base, cpufreq_size; // /arm-io/cpufreq: one 4 KiB window per CPU; size 0 for none
+   // /arm-io/virtio-gpu drm-host-pool: physical base and size of the memory, outside the kernel's window, in which
+   // the host's 3D renderer keeps what the guest maps (UniXNU-droidvm DroidVMVirtioGpu3D.cpp); size 0 for no 3D.
+diff --git a/engine/runtime/loader/src/machine.c b/engine/runtime/loader/src/machine.c
+index 66ab6b2..63cbdf6 100644
+--- a/engine/runtime/loader/src/machine.c
++++ b/engine/runtime/loader/src/machine.c
+@@ -369,6 +369,14 @@ xl_adt_node *xl_machine_tree(const xl_machine *m, const char **error)
+   // launchd loads wifid only where the tree has a node named wlan; no driver matches it.
+   xl_adt_set_str(xl_adt_add(io, "wlan"), "device_type", "wlan");
+ 
++  if (m->camera_front || m->camera_rear) {
++    if (m->camera_model) xl_adt_set_str(product, "unique-model", m->camera_model);
++    xl_adt_add(product, "camera");
++    xl_adt_node *isp = xl_adt_add(io, "isp");
++    if (m->camera_front) xl_adt_set_u32(isp, "camera-front", 1);
++    if (m->camera_rear) xl_adt_set_u32(isp, "camera-rear", 1);
++  }
++
+   unsigned blocks = 0, inputs = 0;
+   for (unsigned i = 0; i < m->ndev; i++) {
+     const xl_device *d = &m->dev[i];
+diff --git a/engine/runtime/xnuhost/src/config.c b/engine/runtime/xnuhost/src/config.c
+index 82d3d79..4872640 100644
+--- a/engine/runtime/xnuhost/src/config.c
++++ b/engine/runtime/xnuhost/src/config.c
+@@ -690,6 +690,12 @@ static int list_switch_add(char *args, size_t size, const char *key, const char
+   return 0;
+ }
+ 
++// CMCapture's virtual-device profile discards the hardware-backed rear stream.
++int xh_camera_boot_args(char *args, size_t size)
++{
++  return list_switch_add(args, size, "owner-hide-vmm", NULL, "cameracaptured");
++}
++
+ // baseband=auto|sim: CommCenter decides its radio from MobileGestalt's IsVirtualDevice first (read in 24A446's libTelephonyUtilDynamic,
+ // TelephonyCapabilitiesGetHardwareModel: a virtual device gets no hardware model, so no command driver dylib, a null factory and
+ // the NoBBRadioModule: "No CommandDriver dylib was loaded"). The kernel hides kern.hv_vmm_present from the processes a boot
+diff --git a/engine/runtime/xnuhost/src/main.c b/engine/runtime/xnuhost/src/main.c
+index dc4a424..4c28d02 100644
+--- a/engine/runtime/xnuhost/src/main.c
++++ b/engine/runtime/xnuhost/src/main.c
+@@ -587,6 +587,14 @@ static int boot(void)
+       // 2 H4DS, 3 H4BC, 10 virtual. Plain H4 is the one UniXNU carries to this bluetoothd over the same Skywalk UART
+       // pipe (drivers/bluetooth/oneios_bt_sk.c); the boot argument bt-transport-override=N tries another.
+       machine.bt_transport = 1;
++      if (getenv("ASOFT_ONEPLUS_BT")) {
++        const char token[] = " asoft_bt_h4=1";
++        if (!strstr(config.boot_args, token)) {
++          if (strlen(config.boot_args) + sizeof token > sizeof config.boot_args) return -1;
++          strcat(config.boot_args, token);
++        }
++        machine.bt_transport = 10; // VM power path; bt-start selects the real H4 data path.
++      }
+       machine.bt_speed = 3000000;
+       const char *address_file = br_bt_address_file();
+       bool address = address_file && br_bt_address(address_file, machine.bt_mac) == 0;
+@@ -701,6 +709,21 @@ static int boot(void)
+ 
+   // The device tree.
+   xl_machine_board(&machine, config.ncpu, kinds, ndev);
++  if (camera) {
++    struct oc_camera available[OC_MAX_CAMERAS];
++    int count = br_camera_list(camera, available, OC_MAX_CAMERAS, 500);
++    if (count > 0 && getenv("ASOFT_CAMERA_V54")) {
++      if (xh_camera_boot_args(config.boot_args, sizeof config.boot_args)) {
++        LOGE("no room in the boot arguments for the camera profile");
++        return -1;
++      }
++      machine.camera_model = "V54AP";
++    }
++    for (int i = 0; i < count; i++) {
++      machine.camera_front |= available[i].facing == OC_FACING_FRONT;
++      machine.camera_rear |= available[i].facing == OC_FACING_BACK;
++    }
++  }
+   machine.timebase_hz = (uint32_t)g_info.timebase_hz;
+   machine.dram_base = phys;
+   machine.dram_size = window;
+@@ -734,16 +757,17 @@ static int boot(void)
+     xh_timebase scale;
+     if (xh_timebase_scale(g_info.timebase_hz, guest_hz, &scale)) {
+       const unsigned before = config.text_fixups_length;
+-      config.text_fixups_length = xh_timebase_fixups(have_image_set ? image_set.build : NULL, scale, config.text_fixups, before, sizeof config.text_fixups);
++      const bool kernel_clock = getenv("ASOFT_KERNEL_CLOCK") != NULL;
++      if (!kernel_clock) config.text_fixups_length = xh_timebase_fixups(have_image_set ? image_set.build : NULL, scale, config.text_fixups, before, sizeof config.text_fixups);
+       const bool fixed = config.text_fixups_length != before;
+-      if (!fixed && !given) {
++      if (!fixed && !given && !kernel_clock) {
+         LOGI("timebase: the host's counter as it is, %llu Hz: no mach_absolute_time fixup for this build, and a trap for every read is not worth %llu Hz",
+              (unsigned long long)g_info.timebase_hz, (unsigned long long)guest_hz);
+       } else {
+         if (xh_timebase_boot_args(config.boot_args, sizeof config.boot_args, guest_hz)) { LOGE("no room in the boot arguments for droidvm-timebase-hz"); return -1; }
+         g_timebase = scale;
+         LOGI("timebase: %llu Hz for the guest over the host's %llu Hz counter (x %u/%u)%s", (unsigned long long)guest_hz,
+-             (unsigned long long)g_info.timebase_hz, scale.num, scale.den, fixed ? "" : "; no mach_absolute_time fixup for this build: every read is a trap");
++             (unsigned long long)g_info.timebase_hz, scale.num, scale.den, fixed ? "" : "; mach_absolute_time uses the guest kernel");
+       }
+     } else if (guest_hz && guest_hz != g_info.timebase_hz) {
+       LOGI("timebase: the host's counter as it is, %llu Hz: no small ratio to %llu Hz", (unsigned long long)g_info.timebase_hz, (unsigned long long)guest_hz);
+diff --git a/engine/runtime/xnuhost/src/xnuhost.h b/engine/runtime/xnuhost/src/xnuhost.h
+index 0062b97..f90eb7c 100644
+--- a/engine/runtime/xnuhost/src/xnuhost.h
++++ b/engine/runtime/xnuhost/src/xnuhost.h
+@@ -220,6 +220,7 @@ bool xh_render_fast(xh_panel_mode *mode, unsigned *scale);
+ // the refresh properties). -1: no room.
+ int  xh_display_boot_args(char *args, size_t size, unsigned scale, unsigned hz);
+ // baseband=auto|sim: adds CommCenter and the baseband daemons to the owner-hide-vmm list (made, or extended when it is there). -1: no room.
++int  xh_camera_boot_args(char *args, size_t size);
+ int  xh_baseband_boot_args(char *args, size_t size, bool on);
+ // Appends the text fixups a UI scale needs on this build's dyld shared cache to a NUL-separated list
+ // (/chosen text-fixups). Returns the list's new length; unknown builds and a scale of 2 add nothing.

@@ -387,7 +387,42 @@ final class HostedAddon {
      * what it has. The update makes the kernel this build pins; the next start then lays the add-on.
      */
     static boolean ensure(Context c) throws IOException {
-        Pins pins = parse(HostedRun.runtimeJson(c));
+        return ensure(c, (String) null);
+    }
+
+    private static final String METAL_PINS = "hosted/oneplus-metal.json";
+    private static String rootedVariant(Context c, boolean updated) {
+        if (!RootedRuntime.onePlus12(RootedDevice.here())) return null;
+        if (updated) return "hosted/oneplus-metal";
+        try (InputStream ignored = c.getAssets().open("hosted/oneplus-camera.json")) {
+            return "hosted/oneplus-camera";
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    static boolean hasOnePlusMetal(Context c) {
+        if (!RootedRuntime.onePlus12(RootedDevice.here())) return false;
+        try (InputStream ignored = c.getAssets().open(METAL_PINS)) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static Pins selectedPins(Context c, String variant) throws IOException {
+        if (variant == null) return parse(HostedRun.runtimeJson(c));
+        try (InputStream in = c.getAssets().open(variant + ".json")) {
+            return parse(new String(Io.readAll(in), StandardCharsets.UTF_8));
+        }
+    }
+
+    static boolean ensure(Context c, boolean updated) throws IOException {
+        return ensure(c, rootedVariant(c, updated));
+    }
+
+    private static boolean ensure(Context c, String variant) throws IOException {
+        Pins pins = selectedPins(c, variant);
         if (pins == null) {
             AppLog.note(c, "hosted: gpu add-on: runtime.json records none");
             return false;
@@ -412,7 +447,7 @@ final class HostedAddon {
         }
         File tmp = tmpDir(root);
         HostedSetupCore.deleteTree(tmp);
-        InputStream asset = openAsset(c);
+        InputStream asset = variant == null ? openAsset(c) : c.getAssets().open(variant + ".bin");
         try {
             Source own = asset == null ? null : () -> asset;
             Source net = null;
@@ -459,8 +494,10 @@ final class HostedAddon {
      * out, and Set up cannot be asked to do what it cannot), so for a release this is false and the rooted Set up (or a start
      * without root) lays it when it can.
      */
-    static boolean waiting(Context c) {
-        Pins pins = parse(HostedRun.runtimeJson(c));
+    static boolean waiting(Context c) throws IOException {
+        boolean updated = new RootedPrefs(c).onePlusMetal() && hasOnePlusMetal(c);
+        String variant = rootedVariant(c, updated);
+        Pins pins = selectedPins(c, variant);
         if (pins == null || pins.problem != null) {
             return false;
         }
@@ -468,7 +505,7 @@ final class HostedAddon {
         if (!new File(image, HostedKernelImport.KERNEL).isFile()) {
             return false;
         }
-        try (InputStream ignored = c.getAssets().open(ASSET)) {
+        try (InputStream ignored = c.getAssets().open(variant == null ? ASSET : variant + ".bin")) {
             return !PhoneSetupHosted.updateState(c).needed() && state(image, pins) != State.CURRENT;
         } catch (IOException e) {
             return false;

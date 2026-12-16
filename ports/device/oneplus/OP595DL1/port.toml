@@ -1,0 +1,59 @@
+# OnePlus 12 CPH2581, boot, full-screen display and touch confirmed on OxygenOS (SDK 36).
+[port]
+format     = 1
+revision   = 12
+name       = "OnePlus 12"
+maintainer = "unassigned"
+tier       = "partial"
+runtime    = "49be88ca87e5"
+tested_sdk = [36, 36]
+uses       = ["soc/qcom/_family"]
+
+[match]
+model_prefix = ["CPH2581"]
+device       = "OP595DL1"
+soc          = "SM8650"
+
+[panel]
+# OxygenOS uses this logical viewport on the 1440x3168 panel in Standard mode.
+width  = 1080
+height = 2376
+hz     = 120
+scale  = 3
+
+[status]
+boot   = "ok"
+touch  = "ok"
+gpu3d  = "untested"
+audio  = "untested"
+wifi   = "ok"
+calls  = "partial"
+sms    = "ok"
+data   = "ok"
+camera = "no"
+return = "partial"
+
+[notes]
+camera = "four cameras exported; existing Data store lacks the capture plug-in"
+return = "volume keys worked; Android rebooted after audio policy timed out"
+calls = "outgoing calls ring the other phone; incoming ringing remains unverified"
+
+[bluetooth]
+address_file = "/data/session/bluetooth.addr"
+
+[battery]
+cycle_node = "cycle_count"
+
+[touch]
+ic_name = "touchpanel"
+
+[haptics]
+device_name = "qcom-hv-haptics"
+
+[clocks]
+gpu_cap       = "/sys/kernel/gpu/gpu_max_clock"
+gpu_cap_table = "/sys/kernel/gpu/gpu_freq_table"
+
+[back]
+composer = ["vendor.qti.hardware.display.composer"]
+launcher = "com.android.launcher"

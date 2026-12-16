@@ -1,0 +1,8 @@
+--- !tapi-tbd-v3
+archs: [ arm64 ]
+platform: ios
+install-name: /usr/lib/libSystem.B.dylib
+exports:
+  - archs: [ arm64 ]
+    symbols: [ _bzero, _bootstrap_port, _sysctlbyname, _strstr, _xpc_pipe_create_from_port, _xpc_dictionary_create, _xpc_dictionary_set_uint64, _pause, _xpc_dictionary_set_string, _xpc_dictionary_set_value, _xpc_dictionary_get_int64, __xpc_pipe_interface_routine, _dprintf, _open, _openat, _mkdirat, _read, _write, _close, _fsync, _unlinkat, _getpid, _pread, _pwrite, _snprintf, _memcmp, _mkdtemp, _chmod, _unlink, _rmdir, _dlopen, _sleep, _notify_register_check, _notify_get_state, _renameatx_np, ___stack_chk_fail, ___stack_chk_guard, ___error, dyld_stub_binder ]
+...
