@@ -7,9 +7,7 @@ extern char *strstr(const char *, const char *);
 extern object xpc_pipe_create_from_port(unsigned, unsigned long long);
 extern object xpc_dictionary_create(const char **, const object *, usize);
 extern void xpc_dictionary_set_uint64(object, const char *, unsigned long long);
-extern int pause(void);
 extern unsigned sleep(unsigned);
-extern void xpc_dictionary_set_int64(object, const char *, long long);
 extern void xpc_dictionary_set_string(object, const char *, const char *);
 extern void xpc_dictionary_set_value(object, const char *, object);
 extern long long xpc_dictionary_get_int64(object, const char *);
@@ -36,55 +34,47 @@ static int configure_domain(object pipe, unsigned type, unsigned uid, int consol
     return error;
 }
 
-// launchctl kill SIGTERM for one named guest job. Its Mach services are
-// activated on demand, so the next scan starts it with the configured transport.
-static int reload_bluetooth(object pipe, unsigned type, unsigned uid, int console)
-{
-    object request = xpc_dictionary_create(0, 0, 0);
-    object reply = 0;
-    if (!request) return -1;
-    xpc_dictionary_set_uint64(request, "type", type);
-    xpc_dictionary_set_uint64(request, "handle", uid);
-    xpc_dictionary_set_uint64(request, "subsystem", 3);
-    xpc_dictionary_set_uint64(request, "routine", 812);
-    xpc_dictionary_set_string(request, "name", "com.apple.bluetoothd");
-    xpc_dictionary_set_int64(request, "signal", 15);
-    int error = _xpc_pipe_interface_routine(pipe, 0, request, &reply, 0);
-    if (!error) error = reply ? (int)xpc_dictionary_get_int64(reply, "error") : -1;
-    dprintf(console, "oneplus-bt: domain %u/%u service reload result %d\n", type, uid, error);
-    return error;
-}
+// The guest gives only the original service manager its bootstrap port, after
+// it starts. Keep its PID across exec so later services inherit the same port.
+extern unsigned mach_task_self_;
+extern int task_get_special_port(unsigned, int, unsigned *);
+extern int mach_port_deallocate(unsigned, unsigned);
+extern int strcmp(const char *, const char *);
+extern int fork(void), usleep(unsigned), execv(const char *, char *const []);
+extern void _exit(int);
 
-// A successful service stays idle until shutdown. Only failed starts need
-// another spawn, so they can inherit the manager's newly available port.
-static void stay_configured(void)
+int main(int argc, char **argv)
 {
-    for (;;) pause();
-}
+    int console = open("/dev/console", 1);
+    if (argc == 2 && !strcmp(argv[1], "--configure")) {
+        object pipe = xpc_pipe_create_from_port(bootstrap_port, 0);
+        if (!pipe) return 1;
+        configure_domain(pipe, 1, 0, console);
+        for (unsigned i = 0; i < 6; ++i) {
+            if (!configure_domain(pipe, 2, 501, console)) return 0;
+            sleep(1);
+        }
+        return 1;
+    }
 
-int main(void)
-{
     char args[2048] = {0};
     usize size = sizeof(args) - 1;
-    if (sysctlbyname("kern.bootargs", args, &size, 0, 0)) return 1;
-    if (!strstr(args, " asoft_bt_h4=1")) stay_configured();
-    if (!bootstrap_port || bootstrap_port == ~0u) return 1;
-    object pipe = xpc_pipe_create_from_port(bootstrap_port, 0);
-    if (!pipe) return 1;
-    int console = open("/dev/console", 1);
-    if (configure_domain(pipe, 1, 0, console)) return 1;
-    // The system domain owns bluetoothd. The mobile domain can appear later.
-    int user_ready = 0;
-    for (unsigned attempt = 0; attempt < 6; ++attempt) {
-        if (!configure_domain(pipe, 2, 501, console)) {
-            user_ready = 1;
-            break;
+    if (!sysctlbyname("kern.bootargs", args, &size, 0, 0) && strstr(args, " asoft_bt_h4=1")) {
+        for (unsigned i = 0; i < 120; ++i) {
+            unsigned port = 0;
+            if (!task_get_special_port(mach_task_self_, 4, &port) && port && port != ~0u) {
+                mach_port_deallocate(mach_task_self_, port);
+                if (fork() == 0) {
+                    char *child[] = {argv[0], "--configure", 0};
+                    execv("/private/var/oneios/bin/oneios-init", child);
+                    _exit(1);
+                }
+                break;
+            }
+            usleep(250000);
         }
-        sleep(5);
     }
-    // launchd returns 113 when the job is absent from this domain.
-    if (reload_bluetooth(pipe, 1, 0, console) == 113 && user_ready)
-        reload_bluetooth(pipe, 2, 501, console);
-    stay_configured();
-    return 0;
+    execv("/private/var/ngpu/bluetooth/stock/oneios-init", argv);
+    dprintf(console, "oneplus-bt: stock service manager exec failed\n");
+    return 1;
 }

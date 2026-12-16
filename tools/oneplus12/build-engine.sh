@@ -13,7 +13,7 @@ fetch() {
 fetch alpersamur3/asoft-hosted af739c6c98c68dc20a7429ae6aa9293ef10efcaf "$work/src"
 fetch Droid-VM/virglrenderer 7e17c8e814e963912fc1e4e737137a31b5efa027 "$work/src/engine/external/virglrenderer"
 cd "$work/src"
-git apply "$here/network.patch"
+git apply "$here/network.patch" "$here/audio.patch"
 case $(uname -s) in Darwin) host=darwin-x86_64 ;; *) host=linux-x86_64 ;; esac
 host=${NDK_HOST:-$host}
 make -C engine/runtime/xnuhost -j2 NDK="$NDK" NDK_HOST="$host" SLIRP="$work/no-slirp" build/android/xnuhost
@@ -24,3 +24,5 @@ cp "$work/libxnuhost_oneplus12.so" "$out/"
 make -C engine/runtime/bridges/camera -j2 NDK="$NDK" NDK_HOST="$host" build/android/oneios-camera
 "$NDK/toolchains/llvm/prebuilt/$host/bin/llvm-strip" -o "$work/liboneioscamera_oneplus12.so" engine/runtime/bridges/camera/build/android/oneios-camera
 cp "$work/liboneioscamera_oneplus12.so" "$out/"
+make -C engine/runtime/bridges NDK="$NDK" NDK_HOST="$host" build/android/liboneiosaudio.so
+cp engine/runtime/bridges/build/android/liboneiosaudio.so "$out/liboneiosaudio_oneplus12.so"

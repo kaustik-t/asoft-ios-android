@@ -1,0 +1,65 @@
+--- a/engine/runtime/bridges/audio/aaudio_helper.c
++++ b/engine/runtime/bridges/audio/aaudio_helper.c
+@@ -380,7 +380,7 @@
+   AAudioStreamBuilder_setSampleRate(builder, (int32_t)rate);
+   AAudioStreamBuilder_setChannelCount(builder, (int32_t)channels);
+   AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+-  AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE);
++  AAudioStreamBuilder_setPerformanceMode(builder, output ? AAUDIO_PERFORMANCE_MODE_POWER_SAVING : AAUDIO_PERFORMANCE_MODE_NONE);
+   AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+   if (output) { AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_MEDIA); AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC); }
+   else AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_VOICE_RECOGNITION);
+@@ -396,8 +396,22 @@
+           AAudioStream_getSharingMode(stream) == AAUDIO_SHARING_MODE_EXCLUSIVE ? "exclusive" : "shared", mmap_used(stream), burst,
+           AAudioStream_getBufferSizeInFrames(stream), AAudioStream_getBufferCapacityInFrames(stream), AAudioStream_getDeviceId(stream),
+           AAudioStream_getSessionId(stream));
++  if (output && start) {
++    // Prime the Android track before requesting playback. A nonblocking write
++    // only fills the available buffer, even if the mixer is not consuming yet.
++    static const int16_t silence[240 * 2];
++    int32_t limit = AAudioStream_getBufferSizeInFrames(stream), sent = 0;
++    while (sent < limit) {
++      int32_t want = limit - sent < 240 ? limit - sent : 240;
++      int32_t n = AAudioStream_write(stream, silence, want, 0);
++      if (n <= 0) break;
++      sent += n;
++    }
++    fprintf(stderr, "oneios-audio: primed %d of %d speaker frames before start\n", sent, limit);
++  }
+   result = start ? AAudioStream_requestStart(stream) : AAUDIO_OK;
+   if (result != AAUDIO_OK) { fprintf(stderr, "oneios-audio: start %s: %s\n", output ? "speaker" : "microphone", AAudio_convertResultToText(result)); AAudioStream_close(stream); return NULL; }
++  if (output && start) fprintf(stderr, "oneios-audio: speaker start accepted\n");
+   return stream;
+ }
+ 
+@@ -562,13 +576,23 @@
+       const unsigned gain = atomic_load(&out_gain);
+       scale(chunk, CHUNK, gain_was, gain);
+       gain_was = gain;
+-      aaudio_result_t n = AAudioStream_write(d->stream, chunk, (int32_t)CHUNK, 200000000);   // 200 ms
+-      if (n < 0) {
+-        fprintf(stderr, "oneios-audio: speaker write: %s\n", AAudio_convertResultToText(n));
+-        report(true, EIO);
+-        struct timespec nap = { 0, 50000000 };
+-        nanosleep(&nap, NULL);
+-      } else d->frames += (uint64_t)n;
++      for (unsigned offset = 0; offset < CHUNK && atomic_load(&d->run);) {
++        int n = AAudioStream_write(d->stream, chunk + 2 * offset, (int32_t)(CHUNK - offset), 0);
++        if (n > 0) {
++          if (!d->frames) fprintf(stderr, "oneios-audio: speaker accepted its first writer frames\n");
++          d->frames += (unsigned)n;
++          offset += (unsigned)n;
++        } else if (!n) {
++          struct timespec nap = { 0, 2000000 };
++          nanosleep(&nap, NULL);
++        } else {
++          fprintf(stderr, "oneios-audio: speaker write: %s\n", AAudio_convertResultToText(n));
++          report(true, EIO);
++          struct timespec nap = { 0, 50000000 };
++          nanosleep(&nap, NULL);
++          break;
++        }
++      }
+     }
+     if (since(&d->reported) >= 10) { clock_gettime(CLOCK_MONOTONIC, &d->reported); out_report("running"); media_hold_start(false, 0); demote_realtime(); }
+   }
